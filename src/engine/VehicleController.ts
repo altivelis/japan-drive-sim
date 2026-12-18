@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { GeoCoord, RoutePlan, VehicleTelemetry } from '../types';
-import { angleDiffRad, clamp } from '../utils/geo';
+import { angleDiffRad, clamp, routePoint } from '../utils/geo';
 import type { ChunkManager } from './ChunkManager';
 import type { GeoOrigin } from './GeoOrigin';
 import type { DrivingInputState } from './InputManager';
@@ -21,7 +21,10 @@ export class VehicleController {
   public rollRad = 0;
   public gear: 'P' | 'D' | 'R' = 'D';
   public turnSignal: 'off' | 'left' | 'right' = 'off';
+  public waitingForRoad = false;
   public currentLayer = 0;
+  public currentRoadId?: string;
+  private laneOffset = 0;
 
   public autoDriveEnabled = false;
   public autoDriveSpeedMultiplier = 1.0;
@@ -40,9 +43,9 @@ export class VehicleController {
     private readonly chunks: ChunkManager,
   ) {}
 
-  placeAt(geoCoord: GeoCoord, headingDeg: number, elevation?: number): void {
+  placeAt(geoCoord: GeoCoord, headingDeg: number, elevation?: number, layer = 0): void {
     const [lx, , lz] = this.origin.geoToLocal(geoCoord, 0);
-    const surface = this.chunks.sampleDrivingSurface(lx, lz, elevation ?? 0, 0);
+    const surface = this.chunks.sampleDrivingSurface(lx, lz, elevation ?? 0, layer);
     this.pos.set(lx, elevation ?? surface.elevation, lz);
     this.headingRad = ((headingDeg % 360) * Math.PI) / 180;
     this.speedMs = 0;
@@ -52,6 +55,8 @@ export class VehicleController {
     this.rollRad = 0;
     this.gear = 'D';
     this.currentLayer = surface.layer;
+    this.currentRoadId = surface.roadId;
+    this.laneOffset = surface.laneOffset;
     this.currentRoadName = surface.roadName;
     this.speedLimitKmh = surface.speedLimitKmh;
     this.syncMeshTransform();
@@ -69,30 +74,13 @@ export class VehicleController {
   }
 
   private sampleRoutePointAtDist(route: RoutePlan, distM: number): [number, number] | null {
-    const geom = route.geometry;
-    const cum = route.cumulativeDistances;
-    if (geom.length < 2) return null;
-    const clamped = Math.max(0, Math.min(cum[cum.length - 1] ?? 0, distM));
-    let lo = 0;
-    let hi = cum.length - 2;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (cum[mid] <= clamped) lo = mid;
-      else hi = mid - 1;
-    }
-    const d0 = cum[lo];
-    const d1 = cum[lo + 1];
-    const t = d1 > d0 ? (clamped - d0) / (d1 - d0) : 0;
-    const lat = geom[lo].lat + (geom[lo + 1].lat - geom[lo].lat) * t;
-    const lng = geom[lo].lng + (geom[lo + 1].lng - geom[lo].lng) * t;
-    const [lx, , lz] = this.origin.geoToLocal({ lat, lng }, 0);
+    const {coord,heading}=routePoint(route,distM);
+    const [lx, , lz] = this.origin.geoToLocal(coord, 0);
+    if(route.alignToRoad)return this.chunks.alignTrackPoint(lx,lz,heading,this.currentLayer);
     return [lx, lz];
   }
 
-  private computeAutoDriveInput(
-    route: RoutePlan,
-    traveledMeters: number,
-  ): DrivingInputState {
+  private computeAutoDriveInput(route: RoutePlan, traveledMeters: number): DrivingInputState {
     const totalM = route.cumulativeDistances[route.cumulativeDistances.length - 1] ?? 0;
     const remainingM = Math.max(0, totalM - traveledMeters);
     if (remainingM < 12) {
@@ -114,7 +102,7 @@ export class VehicleController {
     const dtz = nextPt[1] - prevPt[1];
     const tLen = Math.hypot(dtx, dtz) || 1;
     // Left normal in (+X East, +Z South) = (dtz, -dtx)
-    const leftOffset = 1.65;
+    const leftOffset = this.laneOffset;
     const tx = targetPt[0] + (dtz / tLen) * leftOffset;
     const tz = targetPt[1] - (dtx / tLen) * leftOffset;
 
@@ -124,8 +112,8 @@ export class VehicleController {
     const farHeading = Math.atan2(farPt[0] - targetPt[0], -(farPt[1] - targetPt[1]));
     const curveAngle = Math.abs(angleDiffRad(desiredHeading, farHeading));
 
-    const baseCruiseKmh = Math.min(Math.max(this.speedLimitKmh, 50), 95);
-    const maxSpeedKmh = baseCruiseKmh * this.autoDriveSpeedMultiplier;
+    const baseCruiseKmh = Math.min(this.speedLimitKmh, 95);
+    const maxSpeedKmh = baseCruiseKmh;
     const cornerFactor = clamp(1 - (Math.abs(errRad) * 1.1 + curveAngle * 0.78), 0.28, 1.0);
     const approachFactor = remainingM < 65 ? clamp(remainingM / 65, 0.22, 1) : 1;
     const targetSpeedMs = (maxSpeedKmh * cornerFactor * approachFactor) / 3.6;
@@ -149,15 +137,15 @@ export class VehicleController {
     activeRoute: RoutePlan | null,
     traveledMeters: number,
   ): void {
+    if (manualInput.handbrake || manualInput.brake > 0.02 || Math.abs(manualInput.steer) > 0.1) {
+      this.autoDriveEnabled = false;
+    }
     const usingAuto = this.autoDriveEnabled && activeRoute !== null;
-    const input = usingAuto
-      ? this.computeAutoDriveInput(activeRoute!, traveledMeters)
-      : manualInput;
+    const input = usingAuto ? this.computeAutoDriveInput(activeRoute!, traveledMeters) : manualInput;
 
     // 1. Speed-sensitive steering tuned from 0 to 200 km/h (nimble in city, rock-solid on highways)
     const steerRate = Math.abs(input.steer) > 0.05 ? 4.8 : 7.8;
-    this.smoothSteerInput +=
-      (input.steer - this.smoothSteerInput) * Math.min(1, steerRate * dt);
+    this.smoothSteerInput += (input.steer - this.smoothSteerInput) * Math.min(1, steerRate * dt);
 
     const speedRatio = clamp(Math.abs(this.speedMs) / MAX_FORWARD_SPEED, 0, 1);
     // Exponential curve: 36 deg at 0 km/h, ~13 deg at 80 km/h, ~4.2 deg at 200 km/h
@@ -182,8 +170,7 @@ export class VehicleController {
         // Smooth sporty touring acceleration: ~7.8 m/s^2 off the line, tapering gently near 200 km/h
         const vNorm = clamp(this.speedMs / MAX_FORWARD_SPEED, 0, 1);
         const engineAccel = THREE.MathUtils.lerp(7.8, 3.6, Math.pow(vNorm, 0.85));
-        const mult = usingAuto ? Math.max(1, this.autoDriveSpeedMultiplier) : 1;
-        accel = engineAccel * input.throttle * mult;
+        accel = engineAccel * input.throttle;
       }
     } else if (input.brake > 0.02) {
       if (this.speedMs > 0.25) {
@@ -199,8 +186,7 @@ export class VehicleController {
     const gravitySlopeAccel = -9.81 * Math.sin(this.pitchRad) * 0.52;
     // Calibrated rolling + aero drag: at 55.6 m/s (200 km/h), drag = ~2.6 m/s^2 < 3.6 m/s^2 engineAccel!
     const dragAccel =
-      -this.speedMs * 0.024 -
-      Math.sign(this.speedMs) * this.speedMs * this.speedMs * 0.00042;
+      -this.speedMs * 0.024 - Math.sign(this.speedMs) * this.speedMs * this.speedMs * 0.00042;
 
     this.speedMs += (accel + gravitySlopeAccel + dragAccel) * dt;
 
@@ -215,7 +201,7 @@ export class VehicleController {
     }
 
     const maxAllowedSpeed = usingAuto
-      ? MAX_FORWARD_SPEED * Math.max(1, Math.min(1.5, this.autoDriveSpeedMultiplier * 0.65))
+      ? Math.min(MAX_FORWARD_SPEED, this.speedLimitKmh / 3.6)
       : MAX_FORWARD_SPEED;
     this.speedMs = clamp(this.speedMs, MAX_REVERSE_SPEED, maxAllowedSpeed);
 
@@ -243,8 +229,15 @@ export class VehicleController {
 
     const fwdX = Math.sin(this.headingRad);
     const fwdZ = -Math.cos(this.headingRad);
-    this.pos.x += fwdX * this.speedMs * dt;
-    this.pos.z += fwdZ * this.speedMs * dt;
+    const nextX = this.pos.x + fwdX * this.speedMs * dt;
+    const nextZ = this.pos.z + fwdZ * this.speedMs * dt;
+    this.waitingForRoad = !this.chunks.isReady(this.origin.localToGeo(nextX, 0, nextZ));
+    if (this.waitingForRoad) {
+      this.speedMs = 0;
+      return;
+    }
+    this.pos.x = nextX;
+    this.pos.z = nextZ;
 
     // 4. Road / Terrain Surface Grounding first so roads (including viaducts/station underpasses)
     // are NEVER blocked by overlapping building footprints!
@@ -253,6 +246,7 @@ export class VehicleController {
       this.pos.z,
       this.pos.y,
       this.currentLayer,
+      this.currentRoadId,
     );
 
     // Only enforce solid building polygon walls when off-road
@@ -267,6 +261,7 @@ export class VehicleController {
           this.pos.z,
           this.pos.y,
           this.currentLayer,
+          this.currentRoadId,
         );
       }
     }
@@ -277,12 +272,14 @@ export class VehicleController {
       this.pos.z + fwdZ * 1.4,
       this.pos.y,
       centerSurf.layer,
+      centerSurf.roadId,
     );
     const rearSurf = this.chunks.sampleDrivingSurface(
       this.pos.x - fwdX * 1.4,
       this.pos.z - fwdZ * 1.4,
       this.pos.y,
       centerSurf.layer,
+      centerSurf.roadId,
     );
 
     const elevDiff = centerSurf.elevation - this.pos.y;
@@ -302,6 +299,8 @@ export class VehicleController {
     this.rollRad += (targetRoll - this.rollRad) * Math.min(1, 8 * dt);
 
     this.currentLayer = centerSurf.layer;
+    this.currentRoadId = centerSurf.roadId;
+    this.laneOffset = centerSurf.laneOffset;
     this.currentRoadName = centerSurf.roadName;
     this.speedLimitKmh = centerSurf.speedLimitKmh;
     this.isOnBridge = centerSurf.isBridge;
@@ -328,7 +327,7 @@ export class VehicleController {
 
   getTelemetry(): VehicleTelemetry {
     const geo = this.origin.localToGeo(this.pos.x, this.pos.y, this.pos.z);
-    const headingDeg = (((this.headingRad * 180) / Math.PI) % 360 + 360) % 360;
+    const headingDeg = ((((this.headingRad * 180) / Math.PI) % 360) + 360) % 360;
     return {
       geoCoord: geo,
       headingDeg,

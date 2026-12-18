@@ -1,3 +1,6 @@
+import { validToken } from './token';
+export { validToken } from './token';
+import { BoundedCache } from '../requestQueue';
 import Pbf from 'pbf';
 import type { GeoCoord } from '../../types';
 import { distanceMeters, latLngToTile, tileToLatLng } from '../../utils/geo';
@@ -24,7 +27,7 @@ export interface MapillaryPhoto extends MapillaryCandidate {
 
 export class MapillaryApiError extends Error {
   constructor(
-    public readonly kind: 'no_token' | 'invalid_token' | 'api_error' | 'network',
+    public readonly kind: 'no_token' | 'invalid_token' | 'api_error' | 'network' | 'rate_limit',
     public readonly detail: string,
   ) {
     super(detail);
@@ -52,15 +55,34 @@ interface RawGraphImage {
   error?: { message?: string; type?: string; code?: number; error_subcode?: number };
 }
 
+let retryAt = 0;
+export const mapillaryRetryMs = () => Math.max(0, retryAt - Date.now());
+let generation = 0;
+async function request(url: string, init: RequestInit) {
+  const limited = () =>
+    new MapillaryApiError('rate_limit', '再試行まで約' + Math.ceil(mapillaryRetryMs() / 1000) + '秒');
+  if (mapillaryRetryMs()) throw limited();
+  const response = await fetch(url, init);
+  if (response.status === 429) {
+    const header = response.headers.get('Retry-After');
+    const delay =
+      header && /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header ?? '') - Date.now();
+    retryAt = Math.max(retryAt, Date.now() + Math.max(1000, delay || 60000));
+    throw limited();
+  }
+  return response;
+}
+
 export function getEnvMapillaryToken(): string {
-  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-  return (env?.VITE_MAPILLARY_TOKEN ?? '').trim();
+  const token = import.meta.env?.VITE_MAPILLARY_TOKEN?.trim() ?? '';
+  return validToken(token) ? token : '';
 }
 
 export function getMapillaryToken(): string {
   try {
     const saved = localStorage.getItem(STORAGE_KEY)?.trim();
-    if (saved) return saved;
+    if (saved && validToken(saved)) return saved;
+    if (saved) localStorage.removeItem(STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
@@ -69,18 +91,21 @@ export function getMapillaryToken(): string {
 
 const tileCache = new Map<string, TileImagePoint[]>();
 const tileInFlight = new Map<string, Promise<TileImagePoint[]>>();
-const entityCache = new Map<string, RawGraphImage | null>();
+const entityCache = new BoundedCache<string, RawGraphImage>(300);
 
 export function clearMapillaryCaches(): void {
+  generation++;
   tileCache.clear();
   tileInFlight.clear();
   entityCache.clear();
 }
 
 export function saveMapillaryToken(token: string): void {
+  const clean = token.trim().replace(/^["']|["']$/g, '');
+  if (clean && !validToken(clean))
+    throw new MapillaryApiError('invalid_token', 'Access Tokenの形式が違います');
   clearMapillaryCaches();
   try {
-    const clean = token.trim().replace(/^["']|["']$/g, '');
     if (clean) localStorage.setItem(STORAGE_KEY, clean);
     else localStorage.removeItem(STORAGE_KEY);
   } catch {
@@ -93,7 +118,7 @@ export function buildMapillaryWebUrl(coord: GeoCoord): string {
 }
 
 function headingDiffAbs(aDeg: number, bDeg: number): number {
-  const d = (((bDeg - aDeg) % 360) + 540) % 360 - 180;
+  const d = ((((bDeg - aDeg) % 360) + 540) % 360) - 180;
   return Math.abs(d);
 }
 
@@ -110,7 +135,7 @@ async function throwGraphApiError(res: Response): Promise<never> {
     };
     if (body?.error) {
       const e = body.error;
-      errMsg = `${e.type ?? 'Error'}${e.code ? ` (${e.code})` : ''}: ${e.message ?? res.statusText}`;
+      errMsg = `HTTP ${res.status} (${e.code ?? 'Graph API'})`;
       if (
         e.type === 'OAuthException' ||
         e.code === 190 ||
@@ -262,10 +287,7 @@ export function parseMapillaryImageTile(
       if (!hasPt) continue;
 
       const rawPropId = props['id'];
-      const idStr =
-        rawPropId !== null && rawPropId !== undefined
-          ? String(rawPropId)
-          : featIdStr;
+      const idStr = rawPropId !== null && rawPropId !== undefined ? String(rawPropId) : featIdStr;
       if (!idStr || idStr === '0') continue;
 
       const compassVal = props['compass_angle'];
@@ -287,11 +309,8 @@ export function parseMapillaryImageTile(
   return out;
 }
 
-async function fetchMapillaryZ14Tile(
-  tx: number,
-  ty: number,
-  token: string,
-): Promise<TileImagePoint[]> {
+async function fetchMapillaryZ14Tile(tx: number, ty: number, token: string): Promise<TileImagePoint[]> {
+  const version = generation;
   const key = `14/${tx}/${ty}`;
   const cached = tileCache.get(key);
   if (cached) return cached;
@@ -301,7 +320,7 @@ async function fetchMapillaryZ14Tile(
 
   const task = (async () => {
     const url = `${MAPILLARY_TILE_BASE}/14/${tx}/${ty}?access_token=${encodeURIComponent(token)}`;
-    const res = await fetch(url, { mode: 'cors', signal: AbortSignal.timeout(9000) });
+    const res = await request(url, { mode: 'cors', signal: AbortSignal.timeout(9000) });
     if (res.status === 401 || res.status === 403) {
       throw new MapillaryApiError('invalid_token', `Tile HTTP ${res.status}`);
     }
@@ -318,7 +337,7 @@ async function fetchMapillaryZ14Tile(
       const oldest = tileCache.keys().next().value;
       if (oldest) tileCache.delete(oldest);
     }
-    if (pts.length > 0) tileCache.set(key, pts);
+    if (version === generation && pts.length > 0) tileCache.set(key, pts);
     return pts;
   })();
 
@@ -326,23 +345,21 @@ async function fetchMapillaryZ14Tile(
   try {
     return await task;
   } finally {
-    tileInFlight.delete(key);
+    if (tileInFlight.get(key) === task) tileInFlight.delete(key);
   }
 }
 
-async function fetchGraphImageEntity(
-  id: string,
-  token: string,
-): Promise<RawGraphImage | null> {
+async function fetchGraphImageEntity(id: string, token: string): Promise<RawGraphImage | null> {
+  const version = generation;
   if (entityCache.has(id)) return entityCache.get(id) ?? null;
   const params = new URLSearchParams({
     fields: 'id,thumb_1024_url,thumb_256_url,thumb_original_url,compass_angle,captured_at,is_pano',
     access_token: token,
   });
-  const res = await fetch(
-    `${MAPILLARY_GRAPH_BASE}/${encodeURIComponent(id)}?${params.toString()}`,
-    { mode: 'cors', signal: AbortSignal.timeout(8000) },
-  );
+  const res = await request(`${MAPILLARY_GRAPH_BASE}/${encodeURIComponent(id)}?${params.toString()}`, {
+    mode: 'cors',
+    signal: AbortSignal.timeout(8000),
+  });
   if (!res.ok) {
     // Only propagate auth failures; single deleted image IDs return null cleanly
     if (res.status === 400 || res.status === 401 || res.status === 403) {
@@ -356,19 +373,13 @@ async function fetchGraphImageEntity(
         if (e instanceof MapillaryApiError) throw e;
       }
     }
-    entityCache.set(id, null);
-    return null;
+    if (res.status === 404) return null;
+    await throwGraphApiError(res);
   }
   const json = (await res.json()) as RawGraphImage;
-  if (json.error) {
-    entityCache.set(id, null);
-    return null;
-  }
-  if (entityCache.size > 300) {
-    const oldest = entityCache.keys().next().value;
-    if (oldest) entityCache.delete(oldest);
-  }
-  entityCache.set(id, json);
+  if (json.error) throw new MapillaryApiError('api_error', '画像情報の取得に失敗しました');
+  if (version === generation && (json.thumb_1024_url || json.thumb_original_url || json.thumb_256_url))
+    entityCache.set(id, json);
   return json;
 }
 
@@ -377,10 +388,7 @@ async function fetchGraphImageEntity(
  * Uses tight progressive radii (~150m -> ~360m) to avoid Tokyo density timeouts,
  * and surfaces exact Meta Graph API errors (including HTTP 400 OAuthException!).
  */
-async function queryGraphImagesBbox(
-  coord: GeoCoord,
-  token: string,
-): Promise<TileImagePoint[]> {
+async function queryGraphImagesBbox(coord: GeoCoord, token: string): Promise<TileImagePoint[]> {
   const radii: Array<[number, number]> = [
     [0.00075, 0.0009], // ~165m x 165m (fast even in Shibuya!)
     [0.0018, 0.0022], // ~400m x 400m (suburban / highway)
@@ -395,7 +403,7 @@ async function queryGraphImagesBbox(
       access_token: token,
     });
 
-    const res = await fetch(`${MAPILLARY_GRAPH_BASE}/images?${params.toString()}`, {
+    const res = await request(`${MAPILLARY_GRAPH_BASE}/images?${params.toString()}`, {
       mode: 'cors',
       signal: AbortSignal.timeout(10000),
     });
@@ -433,6 +441,8 @@ export async function findNearbyMapillaryCandidates(
   token = getMapillaryToken(),
 ): Promise<MapillaryCandidate[]> {
   const cleanToken = token.trim();
+  if (cleanToken && !validToken(cleanToken))
+    throw new MapillaryApiError('invalid_token', 'Access Token の形式を確認してください');
   if (!cleanToken) {
     throw new MapillaryApiError('no_token', 'トークンが未設定です');
   }
@@ -445,6 +455,7 @@ export async function findNearbyMapillaryCandidates(
     candidates = await fetchMapillaryZ14Tile(centerTile.x, centerTile.y, cleanToken);
   } catch (err) {
     if (err instanceof MapillaryApiError) {
+      if (err.kind === 'rate_limit' || err.kind === 'invalid_token') throw err;
       lastError = err;
     } else {
       lastError = new MapillaryApiError(
@@ -510,8 +521,7 @@ export async function findNearbyMapillaryCandidates(
     }
     const tooSimilar = picked.some(
       (p) =>
-        distanceMeters(p.coord, item.coord) < 10 &&
-        Math.abs(p.compassAngle - item.compassAngle) < 25,
+        distanceMeters(p.coord, item.coord) < 10 && Math.abs(p.compassAngle - item.compassAngle) < 25,
     );
     if (!tooSimilar) picked.push(item);
     if (picked.length >= 8) break;
@@ -544,11 +554,12 @@ export async function hydrateMapillaryPhoto(
   token = getMapillaryToken(),
 ): Promise<MapillaryPhoto | null> {
   const cleanToken = token.trim();
+  if (cleanToken && !validToken(cleanToken))
+    throw new MapillaryApiError('invalid_token', 'Access Token の形式を確認してください');
   if (!cleanToken) throw new MapillaryApiError('no_token', 'トークンが未設定です');
 
   const entity = await fetchGraphImageEntity(candidate.id, cleanToken);
-  const url1024 =
-    entity?.thumb_1024_url || entity?.thumb_original_url || entity?.thumb_256_url;
+  const url1024 = entity?.thumb_1024_url || entity?.thumb_original_url || entity?.thumb_256_url;
   if (!url1024) return null;
 
   return {

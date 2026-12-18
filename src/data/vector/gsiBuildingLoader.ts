@@ -162,7 +162,7 @@ class GsiBuildingService {
         const url = GSI_BVMAP_Z16_URL.replace('{x}', String(x16)).replace('{y}', String(y16));
         buf = await tileRequestQueue.run(async () => {
           try {
-            const res = await fetch(url, { mode: 'cors' });
+            const res = await fetch(url, { mode: 'cors', signal: AbortSignal.timeout(8000) });
             if (!res.ok) return null;
             return await res.arrayBuffer();
           } catch {
@@ -179,7 +179,7 @@ class GsiBuildingService {
         const oldest = this.z16Cache.keys().next().value;
         if (oldest) this.z16Cache.delete(oldest);
       }
-      this.z16Cache.set(key, parsed);
+      if (buf) this.z16Cache.set(key, parsed);
       return parsed;
     })();
 

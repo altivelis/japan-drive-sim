@@ -1,6 +1,6 @@
 import { GSI_TILE_URLS } from '../../config/constants';
 import { cacheGet, cacheSet } from '../cache/db';
-import { tileRequestQueue } from '../requestQueue';
+import { BoundedCache, fetchTile, tileRequestQueue } from '../requestQueue';
 import { latLngToTileFloat, tileKey } from '../../utils/geo';
 
 const TILE_SIZE = 256;
@@ -8,18 +8,18 @@ const NO_DATA = 8388608; // 2^23
 
 /**
  * GSI DEM Elevation Loader & Sampler.
- * Uses dem5a_png (Z15) -> dem5b_png (Z15) -> dem10b_png (Z14) fallback cascade.
+ * Uses dem5a_png (Z15) -> dem5b_png (Z15) -> dem_png (Z14) fallback cascade.
  */
 class GsiElevationService {
-  private memCache = new Map<string, Float32Array>();
+  private memCache = new BoundedCache<string, Float32Array>(64);
   private inFlight = new Map<string, Promise<Float32Array>>();
-  private dem10bCache = new Map<string, Float32Array | null>();
+  private dem10bCache = new BoundedCache<string, Float32Array>(24);
   private dem10bInFlight = new Map<string, Promise<Float32Array | null>>();
 
   private async fetchPngPixels(url: string): Promise<Uint8ClampedArray | null> {
     return tileRequestQueue.run(async () => {
       try {
-        const res = await fetch(url, { mode: 'cors' });
+        const res = await fetchTile(url);
         if (!res.ok) return null;
         const blob = await res.blob();
         const bitmap = await createImageBitmap(blob);
@@ -79,10 +79,7 @@ class GsiElevationService {
         .replace('{x}', String(x14))
         .replace('{y}', String(y14));
       const rgba = await this.fetchPngPixels(url);
-      if (!rgba) {
-        this.dem10bCache.set(key, null);
-        return null;
-      }
+      if (!rgba) return null;
       const arr = this.decodeGsiPixels(rgba);
       this.dem10bCache.set(key, arr);
       cacheSet('dem', key, arr.buffer.slice(0));
@@ -106,7 +103,7 @@ class GsiElevationService {
     if (pending) return pending;
 
     const task = (async () => {
-      const cached = await cacheGet<ArrayBuffer>('dem', `dem15/${key}`);
+      const cached = await cacheGet<ArrayBuffer>('dem', `dem15-v2/${key}`);
       if (cached && cached.byteLength === TILE_SIZE * TILE_SIZE * 4) {
         const arr = new Float32Array(cached);
         this.memCache.set(key, arr);
@@ -161,16 +158,15 @@ class GsiElevationService {
         const offX = (x & 1) * 128;
         const offY = (y & 1) * 128;
         const d10b = await this.getDem10bTile(x14, y14);
-        if (d10b) {
-          for (let py = 0; py < TILE_SIZE; py++) {
-            const sy = Math.min(255, offY + (py >> 1));
-            for (let px = 0; px < TILE_SIZE; px++) {
-              const idx = py * TILE_SIZE + px;
-              if (Number.isNaN(result[idx])) {
-                const sx = Math.min(255, offX + (px >> 1));
-                const v = d10b[sy * TILE_SIZE + sx];
-                if (!Number.isNaN(v)) result[idx] = v;
-              }
+        if (!d10b) throw new Error('標高を補完できませんでした。再試行してください。');
+        for (let py = 0; py < TILE_SIZE; py++) {
+          const sy = Math.min(255, offY + (py >> 1));
+          for (let px = 0; px < TILE_SIZE; px++) {
+            const idx = py * TILE_SIZE + px;
+            if (Number.isNaN(result[idx])) {
+              const sx = Math.min(255, offX + (px >> 1));
+              const v = d10b[sy * TILE_SIZE + sx];
+              if (!Number.isNaN(v)) result[idx] = v;
             }
           }
         }
@@ -182,7 +178,7 @@ class GsiElevationService {
       }
 
       this.memCache.set(key, result);
-      cacheSet('dem', `dem15/${key}`, result.buffer.slice(0));
+      cacheSet('dem', `dem15-v2/${key}`, result.buffer.slice(0));
       return result;
     })();
 

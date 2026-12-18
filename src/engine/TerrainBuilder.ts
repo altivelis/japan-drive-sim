@@ -19,12 +19,13 @@ export interface TerrainHeightSampler {
 export interface BuiltTerrainChunk {
   mesh: THREE.Mesh;
   sampler: TerrainHeightSampler;
+  grid: TerrainGrid;
 }
 
 async function loadImage(url: string): Promise<ImageBitmap | null> {
   return tileRequestQueue.run(async () => {
     try {
-      const res = await fetch(url, { mode: 'cors' });
+      const res = await fetch(url, { mode: 'cors', signal: AbortSignal.timeout(8000) });
       if (!res.ok) return null;
       const blob = await res.blob();
       return await createImageBitmap(blob);
@@ -56,12 +57,7 @@ export async function fetchGroundTileTexture(
 
   const bitmaps = await Promise.all(
     jobs.map((j) =>
-      loadImage(
-        tpl
-          .replace('{z}', '16')
-          .replace('{x}', String(j.x))
-          .replace('{y}', String(j.y)),
-      ),
+      loadImage(tpl.replace('{z}', '16').replace('{x}', String(j.x)).replace('{y}', String(j.y))),
     ),
   );
 
@@ -177,6 +173,20 @@ export function buildTerrainMesh(
   mesh.receiveShadow = true;
   mesh.name = `terrain-${x15}-${y15}`;
 
+  const grid = { minX, maxX, minZ, maxZ, heights };
+  const sampler = terrainSampler(grid);
+  return { mesh, sampler, grid };
+}
+
+export interface TerrainGrid {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  heights: Float32Array;
+}
+export function terrainSampler({ minX, maxX, minZ, maxZ, heights }: TerrainGrid): TerrainHeightSampler {
+  const cols = GRID_SEGMENTS + 1;
   const spanX = Math.max(1e-3, maxX - minX);
   const spanZ = Math.max(1e-3, maxZ - minZ);
 
@@ -206,5 +216,5 @@ export function buildTerrainMesh(
     },
   };
 
-  return { mesh, sampler };
+  return sampler;
 }

@@ -43,6 +43,10 @@ export interface RoadSegment {
   points: GeoCoord[];
   oneway: boolean;
   isRamp: boolean;
+  startOffset?: number;
+  endOffset?: number;
+  fromLayer?: number;
+  toLayer?: number;
   totalLanes: number;
   forwardLanes: number;
   backwardLanes: number;
@@ -150,7 +154,8 @@ export interface RoutePlan {
   origin: NamedLocation;
   destination: NamedLocation;
   preference: RoutePreference;
-  provider: 'valhalla' | 'osrm';
+  provider: 'osm' | 'vector' | 'import';
+  alignToRoad?: boolean;
   geometry: GeoCoord[];
   cumulativeDistances: number[]; // meters from start for each geometry vertex
   totalDistanceMeters: number;

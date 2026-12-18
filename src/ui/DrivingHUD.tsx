@@ -27,6 +27,7 @@ import { RouteStepsDrawer } from './RouteStepsDrawer';
 import { SpeedCluster } from './SpeedCluster';
 
 interface DrivingHUDProps {
+  onQualityChange: (low: boolean) => void;
   onCycleCamera: () => void;
   onSetTimeOfDay: (time: TimeOfDay) => void;
   onSetGroundStyle: (style: GroundMapStyle) => void;
@@ -54,6 +55,7 @@ const GROUND_LABEL: Record<GroundMapStyle, string> = {
 };
 
 export const DrivingHUD: React.FC<DrivingHUDProps> = ({
+  onQualityChange,
   onCycleCamera,
   onSetTimeOfDay,
   onSetGroundStyle,
@@ -66,6 +68,7 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
   onRespawn,
   onWarpToStep,
 }) => {
+  const [low, setLow] = React.useState(false);
   const {
     hasStartedDrive,
     isSetupOpen,
@@ -123,6 +126,7 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
         <div className="hidden lg:flex flex-col items-center gap-1.5">
           <div className="px-4 py-1.5 rounded-full bg-slate-950/80 backdrop-blur-md border border-slate-700/80 text-xs font-semibold text-slate-100 shadow-lg flex items-center gap-2">
             <span>{telemetry.currentRoadName || '日本の一般道'}</span>
+            {telemetry.isInTunnel && <span className="text-sky-300">トンネル</span>}
             {telemetry.isOnBridge && (
               <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px]">
                 橋梁・高架
@@ -145,9 +149,7 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
               <button
                 onClick={onToggleAutoDrive}
                 className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-                  autoDriveEnabled
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-200 hover:bg-slate-800'
+                  autoDriveEnabled ? 'bg-sky-500 text-slate-950' : 'text-slate-200 hover:bg-slate-800'
                 }`}
                 title="オートドライブ切替 (P)"
               >
@@ -219,9 +221,7 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
           >
             <Building2 className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">
-              {plateauEnabled && plateauAreas.length > 0
-                ? `PLATEAU (${plateauAreas[0]})`
-                : 'PLATEAU'}
+              {plateauEnabled && plateauAreas.length > 0 ? `PLATEAU (${plateauAreas[0]})` : 'PLATEAU'}
             </span>
           </button>
 
@@ -300,7 +300,7 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
           <button
             onClick={onRespawn}
             className="p-2 rounded-xl bg-slate-950/85 hover:bg-slate-900 backdrop-blur-md border border-slate-700/80 text-slate-200 shadow-lg"
-            title="最寄り道路の左車線へ復帰 (R)"
+            title={activeRoute?.provider==='import'?'読み込んだルートへ復帰 (R)':'最寄り道路の左車線へ復帰 (R)'}
           >
             <RotateCcw className="w-4 h-4" />
           </button>
@@ -315,6 +315,16 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
             地図・ナビ
           </button>
 
+          <button
+            className="rounded-xl bg-slate-950/85 border border-slate-700 px-2 py-2 text-xs text-slate-200"
+            title="描画解像度・描画距離・PLATEAUの精度を切替"
+            onClick={() => {
+              setLow(!low);
+              onQualityChange(!low);
+            }}
+          >
+            画質 {low ? '軽量' : '標準'}
+          </button>
           {/* Controls Help */}
           <button
             onClick={() => setControlsHelpOpen(!controlsHelpOpen)}
@@ -346,16 +356,37 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
             </button>
           </div>
           <div className="grid grid-cols-2 gap-y-2 gap-x-4 text-slate-300">
-            <div><kbd className="kbd">W</kbd> / <kbd className="kbd">↑</kbd> アクセル</div>
-            <div><kbd className="kbd">S</kbd> / <kbd className="kbd">↓</kbd> ブレーキ・バック</div>
-            <div><kbd className="kbd">A</kbd> <kbd className="kbd">D</kbd> / <kbd className="kbd">←</kbd> <kbd className="kbd">→</kbd> ハンドル</div>
-            <div><kbd className="kbd">Space</kbd> サイドブレーキ</div>
-            <div><kbd className="kbd">Q</kbd> / <kbd className="kbd">E</kbd> ウインカー 左/右</div>
-            <div><kbd className="kbd">C</kbd> カメラ視点切替</div>
-            <div><kbd className="kbd">P</kbd> オートドライブ ON/OFF</div>
-            <div><kbd className="kbd">R</kbd> 最寄り道路へ復帰</div>
-            <div><kbd className="kbd">[</kbd> / <kbd className="kbd">]</kbd> 前/次の分岐へワープ</div>
-            <div><kbd className="kbd">M</kbd> 地図・目的地変更</div>
+            <div>
+              <kbd className="kbd">W</kbd> / <kbd className="kbd">↑</kbd> アクセル
+            </div>
+            <div>
+              <kbd className="kbd">S</kbd> / <kbd className="kbd">↓</kbd> ブレーキ・バック
+            </div>
+            <div>
+              <kbd className="kbd">A</kbd> <kbd className="kbd">D</kbd> / <kbd className="kbd">←</kbd>{' '}
+              <kbd className="kbd">→</kbd> ハンドル
+            </div>
+            <div>
+              <kbd className="kbd">Space</kbd> サイドブレーキ
+            </div>
+            <div>
+              <kbd className="kbd">Q</kbd> / <kbd className="kbd">E</kbd> ウインカー 左/右
+            </div>
+            <div>
+              <kbd className="kbd">C</kbd> カメラ視点切替
+            </div>
+            <div>
+              <kbd className="kbd">P</kbd> オートドライブ ON/OFF
+            </div>
+            <div>
+              <kbd className="kbd">R</kbd> {activeRoute?.provider==='import'?'読み込んだルートへ復帰':'最寄り道路へ復帰'}
+            </div>
+            <div>
+              <kbd className="kbd">[</kbd> / <kbd className="kbd">]</kbd> 前/次の分岐へワープ
+            </div>
+            <div>
+              <kbd className="kbd">M</kbd> 地図・目的地変更
+            </div>
             <div className="col-span-2 text-slate-400 pt-1 border-t border-slate-800">
               マウスドラッグ: 左右の安全確認（離すと正面へ戻ります）・ゲームパッド対応
             </div>
@@ -375,8 +406,26 @@ export const DrivingHUD: React.FC<DrivingHUDProps> = ({
           <MiniMap />
         </div>
 
-        <div className="hidden md:block text-[10px] text-slate-300/75 bg-slate-950/60 backdrop-blur px-2.5 py-1 rounded-full border border-slate-800/70">
-          出典: 地理院タイル（国土地理院） / Project PLATEAU（国土交通省） / © OpenStreetMap contributors / OpenFreeMap / Mapillary / Valhalla
+        <div className="pointer-events-auto text-center text-[10px] text-slate-200 bg-slate-950/60 backdrop-blur px-2.5 py-1 rounded-full border border-slate-800/70">
+          <a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank" rel="noreferrer">
+            地理院タイル（国土地理院）
+          </a>
+          ・Project PLATEAU（国土交通省）を加工
+          <br />
+          <a href="https://openfreemap.org/" target="_blank" rel="noreferrer">
+            OpenFreeMap
+          </a>{' '}
+          ·{' '}
+          <a href="https://openmaptiles.org/" target="_blank" rel="noreferrer">
+            © OpenMapTiles
+          </a>{' '}
+          ·{' '}
+          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
+            © OpenStreetMap contributors
+          </a>
+          {activeRoute && (activeRoute.provider==='import'?' · インポート経路':activeRoute.provider === 'osm' ? ' · 端末内ナビ' : ' · 簡易ナビ')}
+          <br />
+          信号・標識・制限速度は推定
         </div>
 
         <div className="pointer-events-auto">

@@ -59,11 +59,39 @@ export class NavTracker {
   private closestSegIndex = 0;
   private lastTraveledMeters = 0;
   private offRouteSec = 0;
+  private segments: Array<{
+    first: number;
+    end: number;
+    south: number;
+    north: number;
+    west: number;
+    east: number;
+  }> = [];
   private rerouting = false;
   private arrived = false;
+  private retrySeconds = 0;
 
   setRoute(route: RoutePlan | null, announce = true): void {
     this.route = route;
+    // Long GPX tracks can contain tens of thousands of points. Index short runs
+    // of segments so driving off the line doesn't require projecting every point.
+    this.segments = [];
+    const points = route?.geometry ?? [];
+    for (let first = 0; first < points.length - 1; first += 128) {
+      const end = Math.min(first + 128, points.length - 1);
+      let south = Infinity,
+        north = -Infinity,
+        west = Infinity,
+        east = -Infinity;
+      for (let i = first; i <= end; i++) {
+        south = Math.min(south, points[i].lat);
+        north = Math.max(north, points[i].lat);
+        west = Math.min(west, points[i].lng);
+        east = Math.max(east, points[i].lng);
+      }
+      this.segments.push({ first, end, south, north, west, east });
+    }
+    this.retrySeconds = 0;
     this.closestSegIndex = 0;
     this.lastTraveledMeters = 0;
     this.offRouteSec = 0;
@@ -73,15 +101,13 @@ export class NavTracker {
     if (route && announce) {
       const firstAction = route.steps[1] ?? route.steps[0];
       if (firstAction) {
-        this.voice.speakOnce(
-          `${route.id}:start`,
-          `${route.destination.label}までの案内を開始します。`,
-        );
+        this.voice.speakOnce(`${route.id}:start`, `${route.destination.label}までの案内を開始します。`);
       }
     }
   }
 
   setRerouting(flag: boolean): void {
+    if (this.rerouting && !flag) this.retrySeconds = 25;
     this.rerouting = flag;
     if (flag) {
       this.voice.speak('ルートから外れました。再検索します。');
@@ -93,6 +119,7 @@ export class NavTracker {
     const clamped = Math.max(0, Math.min(this.route.geometry.length - 2, idx));
     this.closestSegIndex = clamped;
     this.lastTraveledMeters = this.route.cumulativeDistances[clamped] ?? 0;
+    this.retrySeconds = 0;
     this.offRouteSec = 0;
     this.arrived = false;
     this.voice.reset();
@@ -106,11 +133,7 @@ export class NavTracker {
     return this.lastTraveledMeters;
   }
 
-  update(
-    carGeo: GeoCoord,
-    dt: number,
-    onRequestReroute?: () => void,
-  ): NavProgress {
+  update(carGeo: GeoCoord, dt: number, onRequestReroute?: () => void, headingDeg?: number): NavProgress {
     if (!this.route || this.route.geometry.length < 2) {
       return {
         active: false,
@@ -139,6 +162,16 @@ export class NavTracker {
     const winEnd = Math.min(maxSeg, this.closestSegIndex + 70);
     let best: SegmentProjection | null = null;
 
+    let bestScore = Infinity;
+    const score = (p: SegmentProjection) => {
+      const a = geom[p.segIndex],
+        b = geom[p.segIndex + 1];
+      const angle = Math.atan2((b.lng - a.lng) * mLng, (b.lat - a.lat) * mLat);
+      const direction =
+        headingDeg == null ? 0 : 4 * (1 - Math.cos(angle - (headingDeg * Math.PI) / 180));
+      const jump = Math.abs(p.traveledMeters - this.lastTraveledMeters);
+      return p.distMeters + direction + Math.min(15, jump * 0.05);
+    };
     for (let i = winStart; i <= winEnd; i++) {
       const proj = projectOntoSegment(
         carGeo,
@@ -150,26 +183,38 @@ export class NavTracker {
         mLat,
         mLng,
       );
-      if (!best || proj.distMeters < best.distMeters) {
+      const cost = score(proj);
+      if (cost < bestScore) {
+        bestScore = cost;
         best = proj;
       }
     }
 
     // If outside close corridor, scan full route so we never lose track
     if (!best || best.distMeters > 28) {
-      for (let i = 0; i <= maxSeg; i++) {
-        const proj = projectOntoSegment(
-          carGeo,
-          geom[i],
-          geom[i + 1],
-          i,
-          cum[i] ?? 0,
-          cum[i + 1] ?? 0,
-          mLat,
-          mLng,
-        );
-        if (!best || proj.distMeters < best.distMeters) {
-          best = proj;
+      for (const block of this.segments) {
+        if (
+          Math.max(block.south - carGeo.lat, carGeo.lat - block.north) * mLat > bestScore ||
+          Math.max(block.west - carGeo.lng, carGeo.lng - block.east) * mLng > bestScore
+        )
+          continue;
+        for (let i = block.first; i < block.end; i++) {
+          if (i >= winStart && i <= winEnd) continue;
+          const proj = projectOntoSegment(
+            carGeo,
+            geom[i],
+            geom[i + 1],
+            i,
+            cum[i],
+            cum[i + 1],
+            mLat,
+            mLng,
+          );
+          const cost = score(proj);
+          if (cost < bestScore) {
+            bestScore = cost;
+            best = proj;
+          }
         }
       }
     }
@@ -179,10 +224,11 @@ export class NavTracker {
     this.lastTraveledMeters = activeProj.traveledMeters;
 
     // True perpendicular off-route check (65m corridor accounts for wide Japanese avenues & highway ramps)
+    this.retrySeconds = Math.max(0, this.retrySeconds - dt);
     const offRoute = activeProj.distMeters > 65;
-    if (offRoute && !this.arrived) {
+    if (offRoute && !this.arrived && this.route.provider !== 'import') {
       this.offRouteSec += dt;
-      if (this.offRouteSec > 4.0 && !this.rerouting) {
+      if (this.offRouteSec > 4.0 && !this.rerouting && !this.retrySeconds) {
         this.offRouteSec = 0;
         onRequestReroute?.();
       }
@@ -197,21 +243,16 @@ export class NavTracker {
     const remainingDurationS = Math.round(this.route.totalDurationSeconds * (1 - progressRatio));
 
     // Determine next upcoming maneuver step smoothly using continuous traveledM
-    let nextStepIdx = 1;
-    for (let s = 1; s < this.route.steps.length; s++) {
-      const step = this.route.steps[s];
-      const stepDistAlong = cum[step.shapeStartIndex] ?? 0;
-      if (stepDistAlong > traveledM + 8) {
-        nextStepIdx = s;
-        break;
-      }
-      nextStepIdx = s;
+    let nextStepIdx = 1,
+      lastStep = this.route.steps.length - 1;
+    while (nextStepIdx < lastStep) {
+      const mid = Math.floor((nextStepIdx + lastStep) / 2);
+      if (cum[this.route.steps[mid].shapeStartIndex] > traveledM + 1) lastStep = mid;
+      else nextStepIdx = mid + 1;
     }
 
     const nextStep =
-      this.route.steps[nextStepIdx] ??
-      this.route.steps[this.route.steps.length - 1] ??
-      null;
+      this.route.steps[nextStepIdx] ?? this.route.steps[this.route.steps.length - 1] ?? null;
     const followingStep = this.route.steps[nextStepIdx + 1] ?? null;
     const nextStepDistAlong = nextStep ? (cum[nextStep.shapeStartIndex] ?? totalM) : totalM;
     const distanceToNextStepM = Math.max(0, nextStepDistAlong - traveledM);

@@ -1,8 +1,9 @@
+import { clipRoads } from './roadClip';
 import Pbf from 'pbf';
 import { VectorTile } from '@mapbox/vector-tile';
 import { JAPAN_ROAD_DEFAULTS, OPENFREEMAP_TILEJSON_URL } from '../../config/constants';
 import { cacheGet, cacheSet } from '../cache/db';
-import { vectorRequestQueue } from '../requestQueue';
+import { fetchTile, vectorRequestQueue } from '../requestQueue';
 import type {
   BuildingFootprint,
   GeoCoord,
@@ -37,12 +38,7 @@ function mapPoiCategory(cls: string, sub: string): PoiCategory | null {
 }
 
 function pickJapaneseName(props: Record<string, unknown>): string {
-  const candidates = [
-    props['name:ja'],
-    props['name:nonlatin'],
-    props['name'],
-    props['name:en'],
-  ];
+  const candidates = [props['name:ja'], props['name:nonlatin'], props['name'], props['name:en']];
   for (const c of candidates) {
     if (typeof c === 'string' && c.trim().length > 0) {
       return c.trim();
@@ -72,14 +68,17 @@ class OpenFreeMapVectorService {
       this.tileTemplatePromise = (async () => {
         const cached = await cacheGet<string>('meta', 'openfreemap-tile-template', 1000 * 60 * 60 * 6);
         if (cached) return cached;
-        const res = await fetch(OPENFREEMAP_TILEJSON_URL, { mode: 'cors' });
+        const res = await fetchTile(OPENFREEMAP_TILEJSON_URL);
         if (!res.ok) throw new Error(`OpenFreeMap TileJSON error: ${res.status}`);
         const json = (await res.json()) as { tiles?: string[] };
         const tpl = json.tiles?.[0];
         if (!tpl) throw new Error('OpenFreeMap TileJSON missing tiles[]');
         cacheSet('meta', 'openfreemap-tile-template', tpl);
         return tpl;
-      })();
+      })().catch((error) => {
+        this.tileTemplatePromise = null;
+        throw error;
+      });
     }
     return this.tileTemplatePromise;
   }
@@ -128,7 +127,7 @@ class OpenFreeMapVectorService {
 
         const defaults = JAPAN_ROAD_DEFAULTS[cls];
         const isRamp = props.ramp === 1;
-        const oneway = props.oneway === 1 || cls === 'motorway' || isRamp;
+        const oneway = Math.abs(Number(props.oneway)) === 1 || cls === 'motorway' || isRamp;
         const layerVal = typeof props.layer === 'number' ? props.layer : 0;
         const isBridge = props.brunnel === 'bridge' || layerVal > 0;
         const isTunnel = props.brunnel === 'tunnel' || layerVal < 0;
@@ -140,8 +139,7 @@ class OpenFreeMapVectorService {
 
         const forwardLanes = oneway ? totalLanes : Math.max(1, Math.floor(totalLanes / 2));
         const backwardLanes = oneway ? 0 : Math.max(1, totalLanes - forwardLanes);
-        const widthMeters =
-          totalLanes * defaults.laneWidth + defaults.shoulder * 2;
+        const widthMeters = totalLanes * defaults.laneWidth + defaults.shoulder * 2;
 
         const lines = feat.loadGeometry();
         for (let li = 0; li < lines.length; li++) {
@@ -151,6 +149,7 @@ class OpenFreeMapVectorService {
           for (let pi = 0; pi < line.length; pi++) {
             pts.push(mvtPointToGeo(line[pi].x, line[pi].y, extent, x, y, z));
           }
+          if (Number(props.oneway) === -1) pts.reverse();
           // Find nearest road label if close
           const midPt = pts[Math.floor(pts.length / 2)];
           let bestName: string | undefined;
@@ -182,7 +181,7 @@ class OpenFreeMapVectorService {
             backwardLanes,
             widthMeters,
             maxSpeedKmh: isRamp ? Math.min(40, defaults.speedLimitKmh) : defaults.speedLimitKmh,
-            layer: layerVal,
+            layer: layerVal || (isTunnel ? -1 : isBridge ? 1 : 0),
             isBridge,
             isTunnel,
           });
@@ -286,6 +285,23 @@ class OpenFreeMapVectorService {
     return { tileKey: key, roads, buildings, pois, roadLabels };
   }
 
+  async loadTileBuffer(z: number, x: number, y: number): Promise<ArrayBuffer> {
+    const key = tileKey(z, x, y);
+    let buf = await cacheGet<ArrayBuffer>('mvt', key);
+    if (!buf) {
+      const tpl = await this.resolveTileTemplate();
+      const url = tpl.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
+      buf = await vectorRequestQueue.run(async () => {
+        const res = await fetchTile(url);
+        if (!res.ok) throw new Error(`Vector tile fetch failed (${res.status})`);
+        return res.arrayBuffer();
+      });
+      cacheSet('mvt', key, buf.slice(0));
+    }
+
+    return buf;
+  }
+
   async loadZ14Tile(x14: number, y14: number): Promise<VectorTileParsedData> {
     const key = tileKey(14, x14, y14);
     const cached = this.parsedZ14Cache.get(key);
@@ -295,21 +311,7 @@ class OpenFreeMapVectorService {
     if (pending) return pending;
 
     const task = (async () => {
-      let buf = await cacheGet<ArrayBuffer>('mvt', key);
-      if (!buf) {
-        const tpl = await this.resolveTileTemplate();
-        const url = tpl
-          .replace('{z}', '14')
-          .replace('{x}', String(x14))
-          .replace('{y}', String(y14));
-        buf = await vectorRequestQueue.run(async () => {
-          const res = await fetch(url, { mode: 'cors' });
-          if (!res.ok) throw new Error(`Vector tile fetch failed (${res.status})`);
-          return res.arrayBuffer();
-        });
-        cacheSet('mvt', key, buf.slice(0));
-      }
-
+      const buf = await this.loadTileBuffer(14, x14, y14);
       const parsed = this.parseMvtBuffer(buf, x14, y14);
       // Keep memory bounded to ~24 Z14 tiles (~96 sq km)
       if (this.parsedZ14Cache.size > 24) {
@@ -335,16 +337,9 @@ class OpenFreeMapVectorService {
     const parent = await this.loadZ14Tile(x15 >> 1, y15 >> 1);
     const bounds = tileToBounds(x15, y15, 15);
     const inBounds = (c: GeoCoord) =>
-      c.lat <= bounds.north &&
-      c.lat > bounds.south &&
-      c.lng >= bounds.west &&
-      c.lng < bounds.east;
+      c.lat <= bounds.north && c.lat > bounds.south && c.lng >= bounds.west && c.lng < bounds.east;
 
-    // Assign roads by midpoint ownership so each road belongs to exactly one Z15 chunk
-    const roads = parent.roads.filter((r) => {
-      const mid = r.points[Math.floor(r.points.length / 2)];
-      return inBounds(mid);
-    });
+    const roads = clipRoads(parent.roads, bounds);
 
     const buildings = parent.buildings.filter((b) => inBounds(b.centroid));
     const pois = parent.pois.filter((p) => inBounds(p.coord));

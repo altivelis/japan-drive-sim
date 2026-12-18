@@ -12,7 +12,7 @@ PCブラウザ上で動作し、**実際の地図データから日本の道路�
 ### 1.2 設計方針（レースゲームではなく「実地予習シミュレーター」）
 - **日本の道路環境への完全対応**: 左側通行、右ハンドル視点、信号機・交差点名看板、一時停止標識、進行方向別通行区分（右折レーン等）、坂道・高低差、高架・トンネルを標準前提とする。
 - **「道を覚える」ための支援機能**: リアルな再現に加えて、カーナビ風の経路ガイド（3D AR矢印＋HUD＋日本語音声）、ランドマーク強調、オートドライブによる下見、長い直線区間を飛ばして分岐点だけ練習できるステップワープ機能を備える。
-- **APIキー不要のオープンデータ構成を基本線とする**: 個人開発・PCブラウザでそのまま動かせるよう、OpenStreetMap・国土地理院タイル・Project PLATEAU・OSRM/Valhalla 等のオープンデータをベースにしつつ、データ取得層を抽象化して将来の商用API連携も可能な設計とする。
+- **APIキー不要のオープンデータ構成を基本線とする**: 個人開発・PCブラウザでそのまま動かせるよう、OpenStreetMap・国土地理院タイル・Project PLATEAU 等のオープンデータをベースにしつつ、データ取得層を抽象化して将来の商用API連携も可能な設計とする。
 
 ---
 
@@ -26,7 +26,7 @@ flowchart TB
         UI["UI / HUD 層 (React + Tailwind)\n・2D地図/ルート設定 (MapLibre GL JS)\n・カーナビHUD / レーンガイド / メーター\n・日本語音声案内 (Web Speech API)"]
         State["状態管理 (Zustand + EventBus)\n・車両テレメトリ / ナビ進行状態 / 設定"]
         Engine["3D シミュレーションエンジン (Three.js)\n・Floating Origin 座標系 (ENU)\n・チャンクストリーミング管理\n・車両物理 (Ackermann + 接地)\n・カメラ制御 / ARナビ描画 / AI交通"]
-        Worker["Web Worker 群\n・OSM道路グラフ構築 & 交差点メッシュ生成\n・国土地理院DEM標高サンプリング\n・建物押し出し & ジオメトリ結合"]
+        Worker["Web Worker 群\n・OSM道路グラフ構築とA*経路探索 & 交差点メッシュ生成\n・国土地理院DEM標高サンプリング\n・建物押し出し & ジオメトリ結合"]
         Cache["ローカルキャッシュ (IndexedDB)\n・OSMタイル / DEMタイル / ルート結果 / ユーザーメモ"]
     end
 
@@ -34,7 +34,7 @@ flowchart TB
         OSM["OpenStreetMap\n(Overpass API / ベクトルタイル)"]
         GSI["国土地理院タイル\n・標高タイル (DEM5A/5B/10B)\n・シームレス空中写真 / 地図タイル\n・住所検索API"]
         PLATEAU["国土交通省 Project PLATEAU\n(3D Tiles: 都市部の実形状建物)"]
-        Routing["経路探索エンジン\n(OSRM / Valhalla)"]
+        Routing["静的な地域別道路データ（GitHub Pages）"]
         Geo["ジオコーディング\n(GSI住所検索 / Nominatim・Photon)"]
     end
 
@@ -45,7 +45,8 @@ flowchart TB
     Worker --> OSM
     Worker --> GSI
     Engine --> PLATEAU
-    UI --> Routing
+    UI --> Worker
+    Worker --> Routing
     UI --> Geo
     UI --> GSI
 ```
@@ -66,7 +67,7 @@ flowchart TB
 | 音声案内 | **Web Speech API (`ja-JP`)** | 追加サーバー・課金なしで日本語ターンバイターン音声案内を実現 |
 
 > **公開API運用上の注意とキャッシュプロキシ設計**
-> Overpass API・国土地理院タイル・公開OSRMサーバーにはレート制限や大量リクエスト禁止規定がある。フロントエンド側で **(1) IndexedDBキャッシュ (2) 同時リクエスト数制限キュー (3) タイル単位の空間クエリ** を必須実装とし、本格運用時は軽量キャッシュプロキシ（Node.js / Cloudflare Workers）またはDockerで自前構築した `japan-latest.osm.pbf` ベースのOSRM/Valhallaに切り替える構成とする。
+> 経路用の道路データは更新時に Overpass API から取得し、地域別に静的配信する。範囲外では OpenFreeMap タイルを IndexedDB にキャッシュし、同時取得数と読込範囲を制限する。
 
 ---
 
@@ -83,7 +84,7 @@ flowchart TB
 | **3D建物（都市部）** | Project PLATEAU 3D Tiles (Phase 3) | 未整備エリア・軽量モード時はOSM建物押し出し | ランドマーク視認性・リアルな街並み |
 | **3D建物（全国共通）** | OSM `building` ポリゴン + `height` / `building:levels` | 階数不明時は用途別デフォルト高（住宅7m、商業12m等） | 全国すべての地域で建物形状・圧迫感を再現 |
 | **目印POI** | OSM `amenity`, `shop`, `brand`, `railway=station` | コンビニ・GS・駅・大型施設を優先抽出 | 「角のコンビニを左折」等の視覚的ランドマーク表示 |
-| **経路探索（ナビ）** | OSRM (`/route/v1/driving`) または Valhalla | インターフェース抽象化により切替可能 | ターンバイターン案内、推奨レーン、所要時間、リルート |
+| **経路探索（ナビ）** | Web Worker + A* | 地域別の静的道路データ、範囲外は地図タイルから推定 | 右左折案内、所要時間、リルート |
 | **場所検索** | 国土地理院 住所検索API + Photon/Nominatim | 緯度経度直接入力・2D地図クリックにも対応 | 出発地・目的地・経由地の指定 |
 
 ### 3.2 標高タイルデコード仕様（国土地理院PNG形式）
@@ -218,9 +219,12 @@ stateDiagram-v2
 ## 6. カーナビ・経路ガイド機能設計
 
 ### 6.1 スタート地点＆目的地設定フロー
+
+設定画面で「フリードライブ」「かんたんナビ」「ルートインポート」を選択する。インポートでは指定区間の座標列から RoutePlan を組み立て、道路探索を行わずに3D案内・音声・オートドライブ・分岐ワープへ渡す。逸脱時も自動再検索せず、Rキーで元の経路へ戻す。
+
 1. **マップ選択画面（起動時 または `M` キー）**:
    - 全画面の2D地図（MapLibre GL JS）を表示。
-   - 検索バーから地名・住所・駅名・観光スポットを検索、または地図上を直接クリックして **出発地（S）**・**目的地（G）**・任意で **経由地** を指定。
+   - 検索バーから地名・住所・駅名・観光スポットを検索、または地図上を直接クリックして **出発地（S）**・**目的地（G）** を指定。
    - **ルートモード選択**: おすすめ / 高速道路優先 / 一般道優先。
    - ルート計算結果（総距離・予想時間・主要通過道路・ステップ一覧）を地図上にプレビュー。
 2. **ドライブ開始（スナップ処理）**:
@@ -406,7 +410,7 @@ project/
     │   ├── cache/                 # IndexedDB キャッシュ管理
     │   ├── osm/                   # Overpass クライアント & OSMパーサー
     │   ├── elevation/             # 国土地理院 DEM タイルデコーダ & 補間器
-    │   ├── routing/               # OSRM / Valhalla ルーティング Adapter & 日本語案内生成器
+    │   ├── routing/               # 地域別道路網・A*経路探索 & 日本語案内生成器
     │   ├── geocoding/             # 国土地理院住所検索 / Nominatim Adapter
     │   └── plateau/               # Project PLATEAU 3D Tiles カタログ解決 (Phase 3)
     ├── workers/                   # Web Workers
@@ -468,7 +472,7 @@ project/
 
 ### Phase 1: MVP — 地図・ナビ設定付き 3Dドライブシミュレーター
 - Vite + React + TypeScript + Three.js + MapLibre GL JS の基盤構築
-- 2D地図上で場所検索/クリックによる出発地・目的地設定と経路探索（Valhalla / OSRM、おすすめ・高速・一般道切替）
+- 2D地図上で場所検索/クリックによる出発地・目的地設定と経路探索（端末内A*、おすすめ・高速・一般道切替）
 - 国土地理院 標高タイル（DEM5A/5B/10B）＋ 空中写真/地図テクスチャによる3D地形チャンク生成
 - OpenFreeMap OSMベクトルタイルからの左側通行道路・交差点・建物・ランドマークPOIの高速3D生成
 - Floating Origin による連続チャンクストリーミングと路面接地 Ackermann 車両物理（キーボード・Gamepad対応）

@@ -1,3 +1,4 @@
+import { BoundedCache } from '../requestQueue';
 import { cacheGet, cacheSet } from '../cache/db';
 import type { GeoCoord } from '../../types';
 
@@ -31,7 +32,7 @@ interface RawPlateauEntry {
 
 class PlateauCatalogService {
   private indexPromise: Promise<Record<string, PlateauBuildingDataset>> | null = null;
-  private muniGridCache = new Map<string, string | null>();
+  private muniGridCache = new BoundedCache<string, string | null>(256);
   private muniInFlight = new Map<string, Promise<string | null>>();
 
   /**

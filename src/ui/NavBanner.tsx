@@ -86,7 +86,7 @@ export const NavBanner: React.FC = () => {
           ) : (
             <>
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-              ルートから外れています（自動で再検索します）
+              {activeRoute.provider==='import'?'ルートを外れました。Rキーで元の経路に戻れます':'ルートから外れています（自動で再検索します）'}
             </>
           )}
         </div>

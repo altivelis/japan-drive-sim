@@ -1,3 +1,4 @@
+import { routePoint } from '../utils/geo';
 import * as THREE from 'three';
 import { elevationService } from '../data/elevation/gsiElevation';
 import type { NavStep, RoutePlan } from '../types';
@@ -117,6 +118,9 @@ export class NavOverlay3D {
     route: RoutePlan | null,
     traveledMeters: number,
     nextStep: NavStep | null,
+    height: number,
+    layer: number,
+    roadId?: string,
   ): void {
     if (!this.enabled || !route || route.geometry.length < 2) {
       if (this.ribbonMesh) this.ribbonMesh.visible = false;
@@ -130,7 +134,7 @@ export class NavOverlay3D {
 
     // Rebuild whenever car progresses >= 24m along route or route changes
     if (route.id !== this.lastRouteId || Math.abs(traveledMeters - this.lastBuildDistM) >= 24) {
-      this.rebuildRibbon(route, traveledMeters);
+      this.rebuildRibbon(route, traveledMeters, height, layer, roadId);
       this.lastRouteId = route.id;
       this.lastBuildDistM = traveledMeters;
     }
@@ -139,7 +143,7 @@ export class NavOverlay3D {
     // Update next-turn floating beacon
     if (nextStep && nextStep.maneuverType !== 'arrive') {
       const [bx, , bz] = this.origin.geoToLocal(nextStep.location, 0);
-      const surf = this.chunks.sampleDrivingSurface(bx, bz, 0, 0);
+      const surf = this.chunks.sampleDrivingSurface(bx, bz, height, layer);
       this.nextTurnBeacon.position.set(bx, surf.elevation, bz);
       this.nextTurnBeacon.rotation.y = elapsedSec * 1.2;
       const pulse = 1 + Math.sin(elapsedSec * 4) * 0.12;
@@ -152,39 +156,26 @@ export class NavOverlay3D {
     // Update destination goal beacon
     const destCoord = route.geometry[route.geometry.length - 1];
     const [gx, , gz] = this.origin.geoToLocal(destCoord, 0);
-    const surfGoal = this.chunks.sampleDrivingSurface(gx, gz, 0, 0);
+    const surfGoal = this.chunks.sampleDrivingSurface(gx, gz, height, layer);
     this.goalBeacon.position.set(gx, surfGoal.elevation, gz);
     this.goalBeacon.rotation.y = elapsedSec * 1.5;
     this.goalBeacon.visible = true;
   }
 
-  private sampleRoutePointAtDistance(route: RoutePlan, distM: number): [number, number] | null {
-    const geom = route.geometry;
-    const cum = route.cumulativeDistances;
-    if (geom.length < 2) return null;
-    const clamped = Math.max(0, Math.min(cum[cum.length - 1] ?? 0, distM));
-
-    // Binary search for segment containing `clamped`
-    let lo = 0;
-    let hi = cum.length - 2;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (cum[mid] <= clamped) lo = mid;
-      else hi = mid - 1;
-    }
-
-    const d0 = cum[lo];
-    const d1 = cum[lo + 1];
-    const t = d1 > d0 ? (clamped - d0) / (d1 - d0) : 0;
-    const a = geom[lo];
-    const b = geom[lo + 1];
-    const lat = a.lat + (b.lat - a.lat) * t;
-    const lng = a.lng + (b.lng - a.lng) * t;
-    const [lx, , lz] = this.origin.geoToLocal({ lat, lng }, 0);
-    return [lx, lz];
+  private sampleRoutePointAtDistance(route: RoutePlan, distM: number, layer:number): [number, number] | null {
+    const {coord,heading}=routePoint(route,distM);
+    const [x, , z] = this.origin.geoToLocal(coord, 0);
+    if(route.alignToRoad)return this.chunks.alignTrackPoint(x,z,heading,layer);
+    return [x, z];
   }
 
-  private rebuildRibbon(route: RoutePlan, traveledMeters: number): void {
+  private rebuildRibbon(
+    route: RoutePlan,
+    traveledMeters: number,
+    height: number,
+    layer: number,
+    roadId?: string,
+  ): void {
     if (this.ribbonMesh) {
       this.group.remove(this.ribbonMesh);
       this.ribbonMesh.geometry.dispose();
@@ -199,18 +190,23 @@ export class NavOverlay3D {
     // Sample every 6m continuously along the route (works seamlessly on 2km straight highways!)
     const pts: Array<[number, number, number]> = [];
     for (let d = startD; d <= endD; d += 6) {
-      const xz = this.sampleRoutePointAtDistance(route, d);
+      const xz = this.sampleRoutePointAtDistance(route, d, layer);
       if (!xz) continue;
-      const surf = this.chunks.sampleDrivingSurface(xz[0], xz[1], 0, 0);
+      const surf = this.chunks.sampleDrivingSurface(xz[0], xz[1], height, layer, roadId);
+      if (surf.onRoad) {
+        height = surf.elevation;
+        layer = surf.layer;
+        roadId = surf.roadId;
+      }
       const geo = this.origin.localToGeo(xz[0], 0, xz[1]);
       const elev = surf.onRoad
         ? surf.elevation
         : Math.max(surf.elevation, elevationService.sampleElevation(geo.lat, geo.lng));
       pts.push([xz[0], elev + 0.45, xz[1]]);
     }
-    const endXz = this.sampleRoutePointAtDistance(route, endD);
+    const endXz = this.sampleRoutePointAtDistance(route, endD, layer);
     if (endXz) {
-      const surf = this.chunks.sampleDrivingSurface(endXz[0], endXz[1], 0, 0);
+      const surf = this.chunks.sampleDrivingSurface(endXz[0], endXz[1], height, layer, roadId);
       pts.push([endXz[0], surf.elevation + 0.45, endXz[1]]);
     }
 

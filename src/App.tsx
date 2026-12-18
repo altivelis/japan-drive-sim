@@ -24,7 +24,7 @@ export const App: React.FC = () => {
       onAutoDriveChanged: (v) => useSimStore.getState().setAutoDriveEnabled(v),
       onToggleMapRequest: () => {
         const cur = useSimStore.getState();
-        if (cur.hasStartedDrive) {
+        if (cur.hasStartedDrive && !cur.isStartingDrive) {
           cur.setSetupOpen(!cur.isSetupOpen);
         }
       },
@@ -71,7 +71,7 @@ export const App: React.FC = () => {
       );
     } catch (err) {
       console.error('Failed to start drive:', err);
-      store.showToast('3Dマップの読み込みに失敗しました。再試行してください。');
+      throw err;
     } finally {
       store.setStartingDrive(false);
     }
@@ -143,6 +143,7 @@ export const App: React.FC = () => {
 
       {/* Driving Cockpit HUD */}
       <DrivingHUD
+        onQualityChange={(low)=>engineRef.current?.setLowQuality(low)}
         onCycleCamera={handleCycleCamera}
         onSetTimeOfDay={handleSetTimeOfDay}
         onSetGroundStyle={handleSetGroundStyle}
@@ -157,7 +158,7 @@ export const App: React.FC = () => {
       />
 
       {/* Interactive 2D Map & Route Navigation Setup */}
-      <MapSelectorModal onStartDrive={handleStartDrive} />
+      <MapSelectorModal onStartDrive={handleStartDrive} onToggleVoice={handleToggleVoice} />
     </div>
   );
 };

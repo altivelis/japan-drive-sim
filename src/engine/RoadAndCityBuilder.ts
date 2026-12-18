@@ -1,11 +1,9 @@
+import { nodeKey } from '../data/vector/roadClip';
 import * as THREE from 'three';
 import { JAPAN_ROAD_DEFAULTS } from '../config/constants';
 import { matchJapanBrand, type JapanBrandVisual } from '../config/japanBrands';
 import { elevationService } from '../data/elevation/gsiElevation';
-import type {
-  GsiBuildingFootprint,
-  GsiPlaceLabel,
-} from '../data/vector/gsiBuildingLoader';
+import type { GsiBuildingFootprint, GsiPlaceLabel } from '../data/vector/gsiBuildingLoader';
 import type { LandmarkPoi, RoadClass, RoadSegment } from '../types';
 import type { GeoOrigin } from './GeoOrigin';
 import {
@@ -19,6 +17,8 @@ import type { TerrainHeightSampler } from './TerrainBuilder';
 
 export interface LocalRoadPolyline {
   id: string;
+  nodes: [string, string];
+  isRamp: boolean;
   name: string;
   roadClass: RoadClass;
   oneway: boolean;
@@ -40,6 +40,7 @@ export interface BuildingCollider2D {
   minZ: number;
   maxZ: number;
   topY: number;
+  hidden?: boolean;
   polygon: Array<[number, number]>;
 }
 
@@ -96,11 +97,7 @@ function resampleLocalPoints(
     const steps = Math.max(1, Math.ceil(dist / maxStep));
     for (let s = 1; s <= steps; s++) {
       const t = s / steps;
-      out.push([
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-      ]);
+      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
     }
   }
   return out;
@@ -126,10 +123,7 @@ function smoothElevationsAboveFloor(
   for (let i = 0; i < pts.length; i++) pts[i][1] = ys[i];
 }
 
-function computePointTangent(
-  pts: Array<[number, number, number]>,
-  i: number,
-): [number, number] {
+function computePointTangent(pts: Array<[number, number, number]>, i: number): [number, number] {
   const curr = pts[i];
   let tx = 0;
   let tz = 0;
@@ -379,12 +373,7 @@ function addCrosswalkQuad(
   const brX = cx - dirX * hl + rx * hw;
   const brZ = cz - dirZ * hl + rz * hw;
 
-  target.positions.push(
-    blX, cy, blZ,
-    brX, cy, brZ,
-    flX, cy, flZ,
-    frX, cy, frZ,
-  );
+  target.positions.push(blX, cy, blZ, brX, cy, brZ, flX, cy, flZ, frX, cy, frZ);
   target.normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
   target.uvs.push(0, 0, 1, 0, 0, 1, 1, 1);
   target.indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
@@ -409,6 +398,15 @@ const SHARED_HOUSING_MAT = new THREE.MeshStandardMaterial({
   color: 0x1e293b,
   roughness: 0.7,
 });
+
+for (const mat of [
+  SHARED_POLE_MAT,
+  SHARED_CONCRETE_POLE_MAT,
+  SHARED_TRANSFORMER_MAT,
+  SHARED_HOUSING_MAT,
+]) {
+  mat.userData.shared = true;
+}
 
 function createTrafficSignalPost(
   x: number,
@@ -523,12 +521,7 @@ function createStopSignPost(
  * Create a glowing 3D Japanese roadside brand pole sign (セブン-イレブン / ローソン / ENEOS etc.)
  * that stands visibly as a navigation memory anchor!
  */
-function createBrandPoleSign(
-  x: number,
-  y: number,
-  z: number,
-  brand: JapanBrandVisual,
-): THREE.Group {
+function createBrandPoleSign(x: number, y: number, z: number, brand: JapanBrandVisual): THREE.Group {
   const g = new THREE.Group();
   g.position.set(x, y, z);
 
@@ -636,15 +629,21 @@ interface BrandPoiLocal {
   brand: JapanBrandVisual;
 }
 
-function buildMergedBuildings(
+export function buildMergedBuildings(
   buildings: GsiBuildingFootprint[],
   brandPois: BrandPoiLocal[],
   origin: GeoOrigin,
   anchorX: number,
   anchorZ: number,
-  terrainSampler: TerrainHeightSampler,
-  material: THREE.MeshStandardMaterial,
-): { mesh: THREE.Mesh | null; colliders: BuildingCollider2D[] } {
+  heights: number[],
+) {
+  const ranges: Array<{
+    coord: GsiBuildingFootprint['centroid'];
+    start: number;
+    end: number;
+    height: number;
+    collider?: number;
+  }> = [];
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
@@ -660,9 +659,8 @@ function buildMergedBuildings(
     const [clx, , clz] = origin.geoToLocal(b.centroid, 0);
     const localCx = clx - anchorX;
     const localCz = clz - anchorZ;
-    const triH = terrainSampler.sampleTriangleHeight(localCx, localCz);
-    const groundElev =
-      triH ?? elevationService.sampleElevation(b.centroid.lat, b.centroid.lng);
+    const groundElev = heights[bi];
+    const start = indices.length;
 
     const baseY = groundElev + b.minHeight - 3.5;
     const topY = groundElev + Math.max(b.height, b.minHeight + 3.5);
@@ -706,8 +704,7 @@ function buildMergedBuildings(
     if (Math.abs(area2) < 6) continue;
     if (area2 < 0) pts.reverse();
 
-    const isOpenOrElevatedStructure =
-      b.ftCode === 3103 || b.ftCode === 3112 || b.minHeight >= 3.0;
+    const isOpenOrElevatedStructure = b.ftCode === 3103 || b.ftCode === 3112 || b.minHeight >= 3.0;
     if (!isOpenOrElevatedStructure) {
       colliders.push({ minX, maxX, minZ, maxZ, topY, polygon: pts });
     }
@@ -758,10 +755,18 @@ function buildMergedBuildings(
       const vRepeat = (mainWallTopY - baseY) / (isHouse ? 10 : 12.5);
 
       positions.push(
-        p0[0], baseY, p0[1],
-        p1[0], baseY, p1[1],
-        p1[0], mainWallTopY, p1[1],
-        p0[0], mainWallTopY, p0[1],
+        p0[0],
+        baseY,
+        p0[1],
+        p1[0],
+        baseY,
+        p1[1],
+        p1[0],
+        mainWallTopY,
+        p1[1],
+        p0[0],
+        mainWallTopY,
+        p0[1],
       );
       normals.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
       uvs.push(0, 0, uRepeat, 0, uRepeat, vRepeat, 0, vRepeat);
@@ -772,10 +777,18 @@ function buildMergedBuildings(
       if (brandStripeColor && brandBandH > 0.2) {
         const fBase = positions.length / 3;
         positions.push(
-          p0[0], mainWallTopY, p0[1],
-          p1[0], mainWallTopY, p1[1],
-          p1[0], topY, p1[1],
-          p0[0], topY, p0[1],
+          p0[0],
+          mainWallTopY,
+          p0[1],
+          p1[0],
+          mainWallTopY,
+          p1[1],
+          p1[0],
+          topY,
+          p1[1],
+          p0[0],
+          topY,
+          p0[1],
         );
         normals.push(nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz);
         uvs.push(0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02);
@@ -800,8 +813,16 @@ function buildMergedBuildings(
       const c1: [number, number, number] = [p[1][0], topY, p[1][1]];
       const c2: [number, number, number] = [p[2][0], topY, p[2][1]];
       const c3: [number, number, number] = [p[3][0], topY, p[3][1]];
-      const rA: [number, number, number] = [(p[3][0] + p[0][0]) * 0.5, ridgeY, (p[3][1] + p[0][1]) * 0.5];
-      const rB: [number, number, number] = [(p[1][0] + p[2][0]) * 0.5, ridgeY, (p[1][1] + p[2][1]) * 0.5];
+      const rA: [number, number, number] = [
+        (p[3][0] + p[0][0]) * 0.5,
+        ridgeY,
+        (p[3][1] + p[0][1]) * 0.5,
+      ];
+      const rB: [number, number, number] = [
+        (p[1][0] + p[2][0]) * 0.5,
+        ridgeY,
+        (p[1][1] + p[2][1]) * 0.5,
+      ];
 
       // Slope 1 (p0-p1-rB-rA)
       pushStyledTriangle(positions, normals, uvs, colors, indices, c0, c1, rB, roofTint, true);
@@ -828,26 +849,105 @@ function buildMergedBuildings(
         indices.push(roofBase + a, roofBase + c, roofBase + bIdx);
       }
     }
+    ranges.push({
+      coord: b.centroid,
+      height: b.height,
+      start,
+      end: indices.length,
+      collider: isOpenOrElevatedStructure ? undefined : colliders.length - 1,
+    });
   }
 
-  if (positions.length === 0) return { mesh: null, colliders };
+  return {
+    position: new Float32Array(positions),
+    normal: new Float32Array(normals),
+    uv: new Float32Array(uvs),
+    color: new Float32Array(colors),
+    index: new Uint32Array(indices),
+    colliders,
+    ranges,
+  };
+}
 
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geom.setIndex(indices);
+export type BuildingData = ReturnType<typeof buildMergedBuildings>;
 
-  const mesh = new THREE.Mesh(geom, material);
-  mesh.castShadow = false;
-  mesh.receiveShadow = true;
-  return { mesh, colliders };
+export function prepareRoads(
+  roads: RoadSegment[],
+  origin: GeoOrigin,
+  anchorX: number,
+  anchorZ: number,
+  terrainSampler: TerrainHeightSampler,
+) {
+  const sampleTerrainAtLocal = (x: number, z: number) => terrainSampler.sampleTriangleHeight(x, z) ?? 0;
+  return roads.map((seg) => {
+    const rawPts: Array<[number, number, number]> = seg.points.map((pt) => {
+      const [lx, , lz] = origin.geoToLocal(pt, 0);
+      const cx = lx - anchorX;
+      const cz = lz - anchorZ;
+      return [cx, sampleTerrainAtLocal(cx, cz), cz];
+    });
+
+    const resampled = resampleLocalPoints(rawPts, 5);
+    if (resampled.length < 2) return null;
+
+    const halfW = seg.widthMeters * 0.5;
+    const floorYs = new Float32Array(resampled.length);
+    let maxSlope = 0;
+    for (let i = 0; i < resampled.length; i++) {
+      const [cx, , cz] = resampled[i];
+      const [tx, tz] = computePointTangent(resampled, i);
+      const rx = -tz;
+      const rz = tx;
+      const hCenter = sampleTerrainAtLocal(cx, cz);
+      const hLeft = sampleTerrainAtLocal(cx - rx * halfW, cz - rz * halfW);
+      const hRight = sampleTerrainAtLocal(cx + rx * halfW, cz + rz * halfW);
+      const safeFloor = Math.max(hCenter, hLeft, hRight);
+      resampled[i][1] = safeFloor;
+      floorYs[i] = safeFloor;
+      if (i > 0) {
+        const horiz = Math.hypot(cx - resampled[i - 1][0], cz - resampled[i - 1][2]) || 1;
+        const slope = Math.abs(safeFloor - resampled[i - 1][1]) / horiz;
+        if (slope > maxSlope) maxSlope = slope;
+      }
+    }
+
+    smoothElevationsAboveFloor(resampled, floorYs, 2);
+
+    if (seg.layer || seg.isRamp) {
+      const distances = [0];
+      for (let i = 1; i < resampled.length; i++) {
+        const a = resampled[i - 1],
+          b = resampled[i];
+        distances.push(distances[i - 1] + Math.hypot(b[0] - a[0], b[2] - a[2]));
+      }
+      const span = distances.at(-1)!;
+      const total = (seg.startOffset ?? 0) + span + (seg.endOffset ?? 0);
+      const from = seg.fromLayer ?? seg.layer,
+        to = seg.toLayer ?? seg.layer;
+      const height = (layer: number) => layer * (layer < 0 ? 6 : 4.8);
+      for (let i = 0; i < resampled.length; i++) {
+        const d = distances[i] + (seg.startOffset ?? 0);
+        const grade = Math.min(total / 2, Math.max(40, Math.abs(height(seg.layer)) * 12));
+        const offset =
+          seg.isRamp && from !== to
+            ? THREE.MathUtils.lerp(height(from), height(to), d / total)
+            : height(seg.layer) +
+              (height(from) - height(seg.layer)) * Math.max(0, 1 - d / grade) +
+              (height(to) - height(seg.layer)) * Math.max(0, 1 - (total - d) / grade);
+        // Approximate a tunnel's grade from its two ends, not every hill above it.
+        if (seg.isTunnel)
+          resampled[i][1] = THREE.MathUtils.lerp(floorYs[0], floorYs.at(-1)!, distances[i] / span);
+        resampled[i][1] += offset;
+      }
+    }
+
+    return { resampled, maxSlope, halfW };
+  });
 }
 
 export function buildCityChunk(
   roads: RoadSegment[],
-  buildings: GsiBuildingFootprint[],
+  buildings: BuildingData,
   pois: LandmarkPoi[],
   gsiLabels: GsiPlaceLabel[],
   origin: GeoOrigin,
@@ -855,6 +955,7 @@ export function buildCityChunk(
   anchorZ: number,
   terrainSampler: TerrainHeightSampler,
   materials: RoadMaterialSet,
+  profiles = prepareRoads(roads, origin, anchorX, anchorZ, terrainSampler),
 ): BuiltCityChunk {
   const roadsGroup = new THREE.Group();
   const landmarksGroup = new THREE.Group();
@@ -921,67 +1022,39 @@ export function buildCityChunk(
     brandPoisLocal.push({ x: lx - anchorX, z: lz - anchorZ, brand });
   }
 
-  for (const seg of roads) {
+  for (const [ri, seg] of roads.entries()) {
     if (seg.points.length < 2) continue;
 
-    const rawPts: Array<[number, number, number]> = seg.points.map((pt) => {
-      const [lx, , lz] = origin.geoToLocal(pt, 0);
-      const cx = lx - anchorX;
-      const cz = lz - anchorZ;
-      return [cx, sampleTerrainAtLocal(cx, cz), cz];
-    });
-
-    const resampled = resampleLocalPoints(rawPts, 5);
-    if (resampled.length < 2) continue;
-
-    const halfW = seg.widthMeters * 0.5;
-    const floorYs = new Float32Array(resampled.length);
-    let maxSlope = 0;
-    for (let i = 0; i < resampled.length; i++) {
-      const [cx, , cz] = resampled[i];
-      const [tx, tz] = computePointTangent(resampled, i);
-      const rx = -tz;
-      const rz = tx;
-      const hCenter = sampleTerrainAtLocal(cx, cz);
-      const hLeft = sampleTerrainAtLocal(cx - rx * halfW, cz - rz * halfW);
-      const hRight = sampleTerrainAtLocal(cx + rx * halfW, cz + rz * halfW);
-      const safeFloor = Math.max(hCenter, hLeft, hRight);
-      resampled[i][1] = safeFloor;
-      floorYs[i] = safeFloor;
-      if (i > 0) {
-        const horiz = Math.hypot(cx - resampled[i - 1][0], cz - resampled[i - 1][2]) || 1;
-        const slope = Math.abs(safeFloor - resampled[i - 1][1]) / horiz;
-        if (slope > maxSlope) maxSlope = slope;
-      }
-    }
-
-    smoothElevationsAboveFloor(resampled, floorYs, 2);
-
-    if (seg.layer > 0 || seg.isBridge) {
-      const lift = Math.max(1, seg.layer) * 4.8;
-      for (let i = 0; i < resampled.length; i++) {
-        const t = i / (resampled.length - 1);
-        const edgeFade =
-          seg.layer >= 1
-            ? 1.0
-            : Math.sin(Math.min(1, t * 5) * (Math.PI / 2)) *
-              Math.sin(Math.min(1, (1 - t) * 5) * (Math.PI / 2));
-        resampled[i][1] +=
-          lift * (seg.isBridge && seg.layer === 0 ? Math.max(0.3, edgeFade * 0.5) : 1.0);
-      }
-    }
-
+    const profile = profiles[ri];
+    if (!profile) continue;
+    const { resampled, maxSlope, halfW } = profile;
     const defaults = JAPAN_ROAD_DEFAULTS[seg.roadClass];
     const yOffset = 0.26 + defaults.priority * 0.025;
 
-    addRoadRibbonWithSkirts(
-      buckets[seg.roadClass],
-      roadSkirtRaw,
-      resampled,
-      seg.widthMeters,
-      yOffset,
-    );
-    if (seg.layer > 0 || seg.isBridge) {
+    addRoadRibbonWithSkirts(buckets[seg.roadClass], roadSkirtRaw, resampled, seg.widthMeters, yOffset);
+    if (seg.isTunnel) {
+      // Three-sided lining, open at both ends.
+      const start = roadSkirtRaw.positions.length / 3;
+      for (let i = 0; i < resampled.length; i++) {
+        const [x, y, z] = resampled[i],
+          [tx, tz] = computePointTangent(resampled, i);
+        for (const [w, h] of [
+          [-halfW, 0],
+          [-halfW, 4.8],
+          [halfW, 4.8],
+          [halfW, 0],
+        ]) {
+          roadSkirtRaw.positions.push(x - tz * w, y + yOffset + h, z + tx * w);
+          roadSkirtRaw.normals.push(tz * Math.sign(w), -h / 5, -tx * Math.sign(w));
+          roadSkirtRaw.uvs.push(0, 0);
+        }
+        if (i)
+          for (let j = 0; j < 3; j++) {
+            const a = start + (i - 1) * 4 + j;
+            roadSkirtRaw.indices.push(a, a + 1, a + 4, a + 1, a + 5, a + 4);
+          }
+      }
+    } else if (seg.layer > 0 || seg.isBridge) {
       addBridgeStructures(bridgeRaw, resampled, seg.widthMeters, yOffset);
     } else if (
       !seg.isTunnel &&
@@ -991,13 +1064,7 @@ export function buildCityChunk(
         (maxSlope > 0.045 && (seg.roadClass === 'secondary' || seg.roadClass === 'tertiary')))
     ) {
       // Authentic Japanese white guardrails on highways, national routes, and mountain passes (箱根 etc.)!
-      addJapaneseGuardrails(
-        guardrailRaw,
-        guardrailPostPositions,
-        resampled,
-        seg.widthMeters,
-        yOffset,
-      );
+      addJapaneseGuardrails(guardrailRaw, guardrailPostPositions, resampled, seg.widthMeters, yOffset);
     }
 
     // Collect streetlights & street trees on arterial avenues
@@ -1046,9 +1113,7 @@ export function buildCityChunk(
       seg.layer === 0 &&
       !seg.isBridge &&
       !seg.isTunnel &&
-      (seg.roadClass === 'secondary' ||
-        seg.roadClass === 'tertiary' ||
-        seg.roadClass === 'minor')
+      (seg.roadClass === 'secondary' || seg.roadClass === 'tertiary' || seg.roadClass === 'minor')
     ) {
       let distAccum = 0;
       let nextPoleDist = 16;
@@ -1063,12 +1128,7 @@ export function buildCityChunk(
           const sideOffset = halfW + 1.15;
           const px = b[0] + rx * sideOffset;
           const pz = b[2] + rz * sideOffset;
-          utilityPolePositions.push([
-            px,
-            sampleTerrainAtLocal(px, pz),
-            pz,
-            Math.atan2(tx, tz),
-          ]);
+          utilityPolePositions.push([px, sampleTerrainAtLocal(px, pz), pz, Math.atan2(tx, tz)]);
           nextPoleDist += 36;
         }
       }
@@ -1087,6 +1147,8 @@ export function buildCityChunk(
 
     localRoads.push({
       id: seg.id,
+      nodes: [nodeKey(seg.points[0]), nodeKey(seg.points.at(-1)!)],
+      isRamp: seg.isRamp,
       name: seg.name || (seg.ref ? `国道${seg.ref}号` : ''),
       roadClass: seg.roadClass,
       oneway: seg.oneway,
@@ -1104,9 +1166,7 @@ export function buildCityChunk(
 
     if (seg.layer === 0 && seg.roadClass !== 'service' && seg.roadClass !== 'motorway') {
       const isMajor =
-        seg.roadClass === 'trunk' ||
-        seg.roadClass === 'primary' ||
-        seg.roadClass === 'secondary';
+        seg.roadClass === 'trunk' || seg.roadClass === 'primary' || seg.roadClass === 'secondary';
       const isMinor = seg.roadClass === 'minor' || seg.roadClass === 'tertiary';
       const endpoints = [
         { pt: resampled[0], next: resampled[1] },
@@ -1159,9 +1219,7 @@ export function buildCityChunk(
       addJunctionDisk(junctionRaw, j.x, j.y, j.z, j.maxWidth * 0.68);
 
       if (j.hasMajor && signalCount < 16) {
-        const tooClose = placedSignalCoords.some(
-          ([sx, sz]) => Math.hypot(sx - j.x, sz - j.z) < 68,
-        );
+        const tooClose = placedSignalCoords.some(([sx, sz]) => Math.hypot(sx - j.x, sz - j.z) < 68);
         if (!tooClose) {
           placedSignalCoords.push([j.x, j.z]);
 
@@ -1339,17 +1397,9 @@ export function buildCityChunk(
       SHARED_CONCRETE_POLE_MAT,
       utilityPolePositions.length,
     );
-    const uArms = new THREE.InstancedMesh(
-      armGeo,
-      SHARED_POLE_MAT,
-      utilityPolePositions.length * 2,
-    );
+    const uArms = new THREE.InstancedMesh(armGeo, SHARED_POLE_MAT, utilityPolePositions.length * 2);
     const transformerCount = Math.ceil(utilityPolePositions.length / 3);
-    const uTrans = new THREE.InstancedMesh(
-      transGeo,
-      SHARED_TRANSFORMER_MAT,
-      transformerCount,
-    );
+    const uTrans = new THREE.InstancedMesh(transGeo, SHARED_TRANSFORMER_MAT, transformerCount);
 
     const dummy = new THREE.Object3D();
     let transIdx = 0;
@@ -1392,15 +1442,17 @@ export function buildCityChunk(
   }
 
   // Build dense merged buildings (GSI Z16 + OSM heights + brand colors + Japanese gable roofs!)
-  const { mesh: buildingsMesh, colliders: buildingColliders } = buildMergedBuildings(
-    buildings,
-    brandPoisLocal,
-    origin,
-    anchorX,
-    anchorZ,
-    terrainSampler,
-    materials.building,
-  );
+  const { colliders: buildingColliders, index } = buildings;
+  let buildingsMesh: THREE.Mesh | null = null;
+  if (index.length) {
+    const geom = new THREE.BufferGeometry();
+    for (const key of ['position', 'normal', 'uv', 'color'] as const) {
+      geom.setAttribute(key, new THREE.BufferAttribute(buildings[key], key === 'uv' ? 2 : 3));
+    }
+    geom.setIndex(new THREE.BufferAttribute(index.slice(), 1));
+    buildingsMesh = new THREE.Mesh(geom, materials.building);
+    buildingsMesh.receiveShadow = true;
+  }
 
   // Build Landmark POI sprites
   const maxPois = 28;
@@ -1427,11 +1479,7 @@ export function buildCityChunk(
     const sprite = new THREE.Sprite(spriteMat);
     const hOffset = poi.category === 'station' ? 26 : 16;
     sprite.position.set(px, groundElev + hOffset, pz);
-    sprite.scale.set(
-      poi.category === 'station' ? 22 : 15,
-      poi.category === 'station' ? 5.5 : 3.8,
-      1,
-    );
+    sprite.scale.set(poi.category === 'station' ? 22 : 15, poi.category === 'station' ? 5.5 : 3.8, 1);
     landmarksGroup.add(sprite);
   }
 

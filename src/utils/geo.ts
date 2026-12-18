@@ -1,4 +1,4 @@
-import type { GeoBounds, GeoCoord, TileCoord } from '../types';
+import type { GeoBounds, GeoCoord, TileCoord, RoutePlan } from '../types';
 
 export const EARTH_RADIUS_M = 6378137;
 const DEG2RAD = Math.PI / 180;
@@ -8,8 +8,7 @@ export function latLngToTileFloat(lat: number, lng: number, z: number): { fx: nu
   const n = 2 ** z;
   const fx = ((lng + 180) / 360) * n;
   const latRad = lat * DEG2RAD;
-  const fy =
-    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+  const fy = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
   return { fx, fy };
 }
 
@@ -59,9 +58,7 @@ export function bearingDeg(from: GeoCoord, to: GeoCoord): number {
   const lat2 = to.lat * DEG2RAD;
   const dLng = (to.lng - from.lng) * DEG2RAD;
   const y = Math.sin(dLng) * Math.cos(lat2);
-  const x =
-    Math.cos(lat1) * Math.sin(lat2) -
-    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
   return (Math.atan2(y, x) * RAD2DEG + 360) % 360;
 }
 
@@ -71,43 +68,6 @@ export function metersPerDegreeLat(): number {
 
 export function metersPerDegreeLng(lat: number): number {
   return 111320 * Math.cos(lat * DEG2RAD);
-}
-
-/**
- * Decode an encoded polyline (Valhalla uses precision 6, OSRM/Google use 5).
- */
-export function decodePolyline(encoded: string, precision = 6): GeoCoord[] {
-  const coords: GeoCoord[] = [];
-  const factor = 10 ** precision;
-  let index = 0;
-  let lat = 0;
-  let lng = 0;
-
-  while (index < encoded.length) {
-    let shift = 0;
-    let result = 0;
-    let byte: number;
-    do {
-      byte = encoded.charCodeAt(index++) - 63;
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20);
-    const dLat = result & 1 ? ~(result >> 1) : result >> 1;
-    lat += dLat;
-
-    shift = 0;
-    result = 0;
-    do {
-      byte = encoded.charCodeAt(index++) - 63;
-      result |= (byte & 0x1f) << shift;
-      shift += 5;
-    } while (byte >= 0x20);
-    const dLng = result & 1 ? ~(result >> 1) : result >> 1;
-    lng += dLng;
-
-    coords.push({ lat: lat / factor, lng: lng / factor });
-  }
-  return coords;
 }
 
 /**
@@ -152,4 +112,21 @@ export function formatDurationJa(seconds: number): string {
   const h = Math.floor(totalMin / 60);
   const m = totalMin % 60;
   return m === 0 ? `${h}時間` : `${h}時間${m}分`;
+}
+
+export function routePoint(route: RoutePlan, meters: number) {
+  const { cumulativeDistances: cum, geometry } = route;
+  const d = clamp(meters, 0, cum.at(-1)!);
+  let i = 0,
+    end = geometry.length - 2;
+  while (i < end) {
+    const mid = (i + end + 1) >> 1;
+    if (cum[mid] <= d) i = mid;
+    else end = mid - 1;
+  }
+  const a = geometry[i],
+    b = geometry[i + 1];
+  const t = (d - cum[i]) / Math.max(1e-6, cum[i + 1] - cum[i]);
+  const coord = { lat: a.lat + (b.lat - a.lat) * t, lng: a.lng + (b.lng - a.lng) * t };
+  return { coord, index: i, heading: bearingDeg(a, b) };
 }

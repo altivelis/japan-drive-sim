@@ -18,6 +18,8 @@ import {
   hydrateMapillaryPhoto,
   MapillaryApiError,
   saveMapillaryToken,
+  validToken,
+  mapillaryRetryMs,
   type MapillaryCandidate,
   type MapillaryPhoto,
 } from '../data/mapillary/mapillaryService';
@@ -67,6 +69,29 @@ export const MapillaryPanel: React.FC = () => {
   const lastQueryModeRef = useRef<string>('');
   const lastFetchTsRef = useRef<number>(0);
   const lastHandledNonceRef = useRef<number>(0);
+  const sequence = useRef(0);
+  const photoSequence = useRef(0);
+  const [retryAt, setRetryAt] = useState(0);
+  useEffect(() => {
+    if (!retryAt || !open || !autoSync) return;
+    const timer = setTimeout(
+      () => {
+        setRetryAt(0);
+        setFetchNonce((n) => n + 1);
+      },
+      Math.max(0, retryAt - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [retryAt, open, autoSync]);
+  useEffect(
+    () => () => {
+      sequence.current++;
+      photoSequence.current++;
+      inFlightRef.current = false;
+      lastQueryCoordRef.current = null;
+    },
+    [open, token, showSettings, targetMode],
+  );
   const inFlightRef = useRef<boolean>(false);
 
   const targetCoord =
@@ -88,12 +113,17 @@ export const MapillaryPanel: React.FC = () => {
         // 1) Enforce minimum 5-second cooldown between auto-sync fetches
         if (now - lastFetchTsRef.current < AUTO_SYNC_MIN_COOLDOWN_MS) return;
         // 2) Enforce speed-adaptive travel distance (100m city / 200m highway / 350m high-speed)
-        const minDistM =
-          targetMode === 'next_turn' ? 20 : getAutoSyncDistanceMeters(telemetry.speedKmh);
+        const minDistM = targetMode === 'next_turn' ? 20 : getAutoSyncDistanceMeters(telemetry.speedKmh);
         const moved = distanceMeters(lastQueryCoordRef.current, targetCoord);
         if (moved < minDistM) return;
       }
 
+      setRetryAt(0);
+      const id = ++sequence.current;
+      photoSequence.current++;
+      setLoadingPhotoSwitch(false);
+      setHydratedById({});
+      setCandidates([]);
       inFlightRef.current = true;
       lastQueryCoordRef.current = { ...targetCoord };
       lastQueryModeRef.current = targetMode;
@@ -109,6 +139,7 @@ export const MapillaryPanel: React.FC = () => {
           currentToken,
         );
 
+        if (sequence.current !== id) return;
         if (list.length === 0) {
           setCandidates([]);
           setPhotoIdx(0);
@@ -121,6 +152,7 @@ export const MapillaryPanel: React.FC = () => {
         let firstValidIdx = 0;
         for (let i = 0; i < Math.min(3, list.length); i++) {
           const p = await hydrateMapillaryPhoto(list[i], currentToken);
+          if (sequence.current !== id) return;
           if (p) {
             firstPhoto = p;
             firstValidIdx = i;
@@ -136,10 +168,14 @@ export const MapillaryPanel: React.FC = () => {
           setErrorMsg('周辺候補のサムネイルを取得できませんでした');
         }
       } catch (err) {
+        if (sequence.current !== id) return;
         setCandidates([]);
         if (err instanceof MapillaryApiError) {
           setErrorDetail(err.detail);
-          if (err.kind === 'invalid_token') {
+          if (err.kind === 'rate_limit') {
+            setErrorMsg('Mapillary の利用制限により取得を一時停止中です');
+            setRetryAt(Date.now() + mapillaryRetryMs());
+          } else if (err.kind === 'invalid_token') {
             setErrorMsg(
               '認証エラー：Client secret ではなく「Client Token / Access Token（MLY|...）」を入力してください（アプリ作成時の read 権限も要確認）',
             );
@@ -154,8 +190,10 @@ export const MapillaryPanel: React.FC = () => {
           setErrorDetail(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        inFlightRef.current = false;
-        setLoading(false);
+        if (sequence.current === id) {
+          inFlightRef.current = false;
+          setLoading(false);
+        }
       }
     },
     [targetCoord.lat, targetCoord.lng, telemetry.headingDeg, telemetry.speedKmh, targetMode],
@@ -167,11 +205,7 @@ export const MapillaryPanel: React.FC = () => {
     const isForced = fetchNonce !== lastHandledNonceRef.current;
     if (isForced) {
       lastHandledNonceRef.current = fetchNonce;
-    } else if (
-      !autoSync &&
-      lastQueryCoordRef.current &&
-      lastQueryModeRef.current === targetMode
-    ) {
+    } else if (!autoSync && lastQueryCoordRef.current && lastQueryModeRef.current === targetMode) {
       return;
     }
     loadCandidatesAndFirstPhoto(isForced);
@@ -181,6 +215,8 @@ export const MapillaryPanel: React.FC = () => {
   const selectPhotoIndex = async (nextIdx: number) => {
     if (candidates.length === 0) return;
     const wrapped = ((nextIdx % candidates.length) + candidates.length) % candidates.length;
+    const requestId = ++photoSequence.current;
+    setLoadingPhotoSwitch(false);
     setPhotoIdx(wrapped);
     const cand = candidates[wrapped];
     if (!cand || hydratedById[cand.id]) return;
@@ -190,11 +226,20 @@ export const MapillaryPanel: React.FC = () => {
     setLoadingPhotoSwitch(true);
     try {
       const photo = await hydrateMapillaryPhoto(cand, currentToken);
+      if (requestId !== photoSequence.current) return;
       if (photo) {
         setHydratedById((prev) => ({ ...prev, [photo.id]: photo }));
       }
+    } catch (err) {
+      if (requestId !== photoSequence.current) return;
+      if (mapillaryRetryMs()) setRetryAt(Date.now() + mapillaryRetryMs());
+      setErrorMsg(
+        mapillaryRetryMs()
+          ? '利用制限のため取得を一時停止中です'
+          : '写真の取得に失敗しました。再試行してください。',
+      );
     } finally {
-      setLoadingPhotoSwitch(false);
+      if (requestId === photoSequence.current) setLoadingPhotoSwitch(false);
     }
   };
 
@@ -203,10 +248,11 @@ export const MapillaryPanel: React.FC = () => {
   const activeCandidate = candidates[photoIdx] ?? null;
   const activePhoto = activeCandidate ? (hydratedById[activeCandidate.id] ?? null) : null;
   const trimmedInput = tokenInput.trim().replace(/^["']|["']$/g, '');
-  const looksWrongFormat = trimmedInput.length > 0 && !trimmedInput.startsWith('MLY|');
+  const looksWrongFormat = trimmedInput.length > 0 && !validToken(trimmedInput);
 
   const handleSaveToken = (e: React.FormEvent) => {
     e.preventDefault();
+    if (looksWrongFormat) return;
     saveMapillaryToken(tokenInput);
     const updated = getMapillaryToken();
     setToken(updated);
@@ -330,13 +376,16 @@ export const MapillaryPanel: React.FC = () => {
             )}
 
             <p className="text-slate-300 leading-relaxed">
-              Developers 画面の <strong className="text-emerald-300">Access Token（MLY|... で始まる方）</strong> を入力してください。
+              Developers 画面の{' '}
+              <strong className="text-emerald-300">Access Token（MLY|... で始まる方）</strong>{' '}
+              を入力してください。
               <span className="text-slate-400">（※ Client secret は不要です）</span>
             </p>
 
             <form onSubmit={handleSaveToken} className="space-y-2">
               <input
-                type="text"
+                type="password"
+                autoComplete="off"
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value)}
                 placeholder="MLY|1234567890|abcdef..."
@@ -344,12 +393,14 @@ export const MapillaryPanel: React.FC = () => {
               />
               {looksWrongFormat && (
                 <div className="text-[10px] text-amber-300">
-                  ※ 通常は <code className="font-mono">MLY|...</code> で始まります（Client secret ではなく Access Token をコピーしてください）
+                  ※ 通常は <code className="font-mono">MLY|...</code> で始まります（Client secret
+                  ではなく Access Token をコピーしてください）
                 </div>
               )}
               <div className="flex gap-1.5">
                 <button
                   type="submit"
+                  disabled={looksWrongFormat}
                   className="flex-1 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition"
                 >
                   保存して接続テスト
@@ -445,9 +496,7 @@ export const MapillaryPanel: React.FC = () => {
                   {errorMsg || '周辺の投稿写真が見つかりませんでした'}
                 </p>
                 {errorDetail && (
-                  <p className="font-mono text-[9px] text-amber-300/90 break-all">
-                    詳細: {errorDetail}
-                  </p>
+                  <p className="font-mono text-[9px] text-amber-300/90 break-all">詳細: {errorDetail}</p>
                 )}
                 <div className="flex items-center justify-center gap-3 pt-1">
                   <button
@@ -489,7 +538,8 @@ export const MapillaryPanel: React.FC = () => {
             />
             <div className="flex items-center justify-between px-4 py-2.5 text-xs text-slate-200 bg-slate-950">
               <span>
-                撮影: {formatCapturedDate(activePhoto.capturedAt)} ・ 距離 約{activePhoto.distanceM}m ・ 方位 {activePhoto.compassAngle}° ({photoIdx + 1}/{candidates.length})
+                撮影: {formatCapturedDate(activePhoto.capturedAt)} ・ 距離 約{activePhoto.distanceM}m ・
+                方位 {activePhoto.compassAngle}° ({photoIdx + 1}/{candidates.length})
               </span>
               <div className="flex items-center gap-3">
                 <a

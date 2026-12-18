@@ -1,9 +1,8 @@
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { GLTFExtensionsPlugin } from '3d-tiles-renderer/three/plugins';
 import * as THREE from 'three';
 import { TilesRenderer } from '3d-tiles-renderer';
-import {
-  plateauCatalog,
-  type PlateauBuildingDataset,
-} from '../data/plateau/plateauCatalog';
+import { plateauCatalog, type PlateauBuildingDataset } from '../data/plateau/plateauCatalog';
 import type { GeoBounds, GeoCoord } from '../types';
 import type { GeoOrigin } from './GeoOrigin';
 
@@ -13,7 +12,7 @@ interface ActivePlateauTileset {
   dataset: PlateauBuildingDataset;
   renderer: TilesRenderer;
   loadedModels: number;
-  bounds: GeoBounds | null;
+  visible: Map<object, GeoBounds>;
   lastUsedMs: number;
 }
 
@@ -23,9 +22,23 @@ interface ActivePlateauTileset {
  */
 export class PlateauManager {
   public readonly rootGroup = new THREE.Group();
+  private readonly draco = new DRACOLoader()
+    .setWorkerLimit(2)
+    .setDecoderPath(
+      import.meta.env?.DEV
+        ? '/node_modules/three/examples/jsm/libs/draco/gltf/'
+        : (import.meta.env?.BASE_URL ?? './') + 'draco/',
+    );
   private enabled = true;
+  private errorTarget = 14;
+
+  setLowQuality(low: boolean) {
+    this.errorTarget = low ? 28 : 14;
+    for (const item of this.activeSets.values()) item.renderer.errorTarget = this.errorTarget;
+  }
   private activeSets = new Map<string, ActivePlateauTileset>();
   private lastProbeKey = '';
+  private coverageDirty = false;
   private probeToken = 0;
 
   constructor(
@@ -39,6 +52,7 @@ export class PlateauManager {
   setEnabled(enabled: boolean): void {
     if (this.enabled === enabled) return;
     this.enabled = enabled;
+    this.probeToken++;
     this.rootGroup.visible = enabled;
     this.onCoverageChanged?.();
     this.emitStatus();
@@ -55,15 +69,9 @@ export class PlateauManager {
   hasCoverageAt(coord: GeoCoord): boolean {
     if (!this.enabled) return false;
     for (const entry of this.activeSets.values()) {
-      if (entry.loadedModels < 2 || !entry.bounds) continue;
-      const b = entry.bounds;
-      if (
-        coord.lat <= b.north &&
-        coord.lat >= b.south &&
-        coord.lng >= b.west &&
-        coord.lng <= b.east
-      ) {
-        return true;
+      for (const b of entry.visible.values()) {
+        if (coord.lat <= b.north && coord.lat >= b.south && coord.lng >= b.west && coord.lng <= b.east)
+          return true;
       }
     }
     return false;
@@ -86,6 +94,11 @@ export class PlateauManager {
     for (const entry of this.activeSets.values()) {
       entry.renderer.setResolutionFromRenderer(this.camera, this.webglRenderer);
     }
+  }
+
+  dispose() {
+    this.clearAll();
+    this.draco.dispose();
   }
 
   clearAll(): void {
@@ -115,7 +128,7 @@ export class PlateauManager {
     }
     const loadedNames: string[] = [];
     for (const entry of this.activeSets.values()) {
-      if (entry.loadedModels > 0) {
+      if (entry.visible.size > 0) {
         loadedNames.push(entry.dataset.name);
       }
     }
@@ -131,7 +144,7 @@ export class PlateauManager {
     if (!force && probeKey === this.lastProbeKey) return;
     this.lastProbeKey = probeKey;
 
-    const token = this.probeToken;
+    const token = ++this.probeToken;
     plateauCatalog.findDatasetsAround(carGeo).then((datasets) => {
       if (token !== this.probeToken || !this.enabled) return;
 
@@ -149,14 +162,13 @@ export class PlateauManager {
 
       // Evict faraway municipalities if more than 4 are loaded
       if (this.activeSets.size > 4) {
-        const sorted = Array.from(this.activeSets.values()).sort(
-          (a, b) => a.lastUsedMs - b.lastUsedMs,
-        );
+        const sorted = Array.from(this.activeSets.values()).sort((a, b) => a.lastUsedMs - b.lastUsedMs);
         for (const item of sorted) {
           if (this.activeSets.size <= 4) break;
           if (!neededCodes.has(item.dataset.muniCode)) {
             this.disposeEntry(item);
             this.activeSets.delete(item.dataset.muniCode);
+            this.coverageDirty = true;
           }
         }
       }
@@ -167,7 +179,8 @@ export class PlateauManager {
 
   private mountDataset(dataset: PlateauBuildingDataset): void {
     const tiles = new TilesRenderer(dataset.url);
-    tiles.errorTarget = 14;
+    tiles.registerPlugin(new GLTFExtensionsPlugin({ dracoLoader: this.draco, autoDispose: false }));
+    tiles.errorTarget = this.errorTarget;
     tiles.maxDepth = 16;
     tiles.setCamera(this.camera);
     tiles.setResolutionFromRenderer(this.camera, this.webglRenderer);
@@ -182,21 +195,32 @@ export class PlateauManager {
       dataset,
       renderer: tiles,
       loadedModels: 0,
-      bounds: null,
+      visible: new Map(),
       lastUsedMs: Date.now(),
     };
 
-    tiles.addEventListener('load-tile-set', () => {
-      const reg = (tiles.root as { boundingVolume?: { region?: number[] } } | null)
-        ?.boundingVolume?.region;
-      if (reg && reg.length >= 4) {
-        entry.bounds = {
+    tiles.addEventListener('load-tileset', () => {
+      this.coverageDirty = true;
+    });
+    tiles.addEventListener('tile-visibility-change', ({ tile, visible }) => {
+      const content = tile.content as { boundingVolume?: { region?: number[] } } | undefined;
+      const reg =
+        content?.boundingVolume?.region ?? (tile.boundingVolume as { region?: number[] }).region;
+      if (!visible) entry.visible.delete(tile);
+      else if (reg && reg.length >= 4) {
+        entry.visible.set(tile, {
           west: reg[0] * RAD2DEG,
           south: reg[1] * RAD2DEG,
           east: reg[2] * RAD2DEG,
           north: reg[3] * RAD2DEG,
-        };
+        });
       }
+      this.coverageDirty = true;
+    });
+    tiles.addEventListener('dispose-model', ({ tile }) => {
+      entry.visible.delete(tile);
+      entry.loadedModels = Math.max(0, entry.loadedModels - 1);
+      this.coverageDirty = true;
     });
 
     tiles.addEventListener('load-model', (ev: { scene: THREE.Object3D }) => {
@@ -216,7 +240,7 @@ export class PlateauManager {
       entry.loadedModels++;
       if (entry.loadedModels === 1 || entry.loadedModels === 2) {
         this.emitStatus();
-        this.onCoverageChanged?.();
+        this.coverageDirty = true;
       }
     });
 
@@ -232,6 +256,11 @@ export class PlateauManager {
     this.camera.updateMatrixWorld();
     for (const entry of this.activeSets.values()) {
       entry.renderer.update();
+    }
+    if (this.coverageDirty) {
+      this.coverageDirty = false;
+      this.emitStatus();
+      this.onCoverageChanged?.();
     }
   }
 }

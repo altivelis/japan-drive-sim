@@ -48,7 +48,7 @@ export function buildGsiRasterStyle(kind: 'std' | 'pale' | 'photo'): maplibregl.
         type: 'raster',
         tiles: [GSI_TILE_URLS[kind]],
         tileSize: 256,
-        attribution: '地理院タイル（国土地理院）',
+        attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html">地理院タイル（国土地理院）</a>',
       },
     },
     layers: [

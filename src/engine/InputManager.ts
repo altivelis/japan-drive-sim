@@ -37,7 +37,7 @@ export class InputManager {
   private isTypingTarget(target: EventTarget | null): boolean {
     if (!(target instanceof HTMLElement)) return false;
     const tag = target.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+    return tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
   }
 
   private handleKeyDown = (e: KeyboardEvent) => {

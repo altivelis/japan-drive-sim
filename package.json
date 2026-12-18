@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "build:routing": "node scripts/build-routing.mjs",
+    "test": "tsx --test tests/regression.test.ts",
+    "test:browser": "node tests/drive.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
@@ -12,6 +15,7 @@
   "dependencies": {
     "@mapbox/vector-tile": "^2.0.3",
     "3d-tiles-renderer": "^0.5.4",
+    "fflate": "^0.8.4",
     "idb": "^8.0.2",
     "lucide-react": "^0.511.0",
     "maplibre-gl": "^5.5.0",
@@ -19,15 +23,18 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "three": "^0.176.0",
+    "tinyqueue": "^3.0.0",
     "zustand": "^5.0.5"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/vite": "^4.1.7",
     "@types/react": "^19.1.5",
     "@types/react-dom": "^19.1.5",
     "@types/three": "^0.176.0",
     "@vitejs/plugin-react": "^4.5.0",
     "tailwindcss": "^4.1.7",
+    "tsx": "^4.23.16",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   }

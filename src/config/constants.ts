@@ -83,22 +83,21 @@ export const GSI_TILE_URLS = {
   std: 'https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png',
   dem5a: 'https://cyberjapandata.gsi.go.jp/xyz/dem5a_png/{z}/{x}/{y}.png',
   dem5b: 'https://cyberjapandata.gsi.go.jp/xyz/dem5b_png/{z}/{x}/{y}.png',
-  dem10b: 'https://cyberjapandata.gsi.go.jp/xyz/dem10b_png/{z}/{x}/{y}.png',
+  dem10b: 'https://cyberjapandata.gsi.go.jp/xyz/dem_png/{z}/{x}/{y}.png',
 } as const;
 
 export const OPENFREEMAP_TILEJSON_URL = 'https://tiles.openfreemap.org/planet';
-export const VALHALLA_URL = 'https://valhalla1.openstreetmap.de/route';
-export const OSRM_URL = 'https://router.project-osrm.org/route/v1/driving';
+const env = import.meta.env;
 export const GSI_ADDRESS_SEARCH_URL =
   'https://msearch.gsi.go.jp/address-search/AddressSearch';
-export const PHOTON_SEARCH_URL = 'https://photon.komoot.io/api/';
+export const PHOTON_SEARCH_URL = env?.VITE_PHOTON_URL || (env?.DEV ? 'https://photon.komoot.io/api/' : '');
 
 export const DEFAULT_JAPAN_CENTER = { lat: 35.6595, lng: 139.7005 };
 
 export const DRIVING_PRESETS: DrivingPreset[] = [
   {
     id: 'shibuya-tokyo',
-    title: '渋谷 → 表参道 → 東京駅',
+    title: '渋谷 → 東京駅',
     subtitle: '都心幹線（国道246号・内堀通り）の車線と交差点を予習',
     tag: '都心市街',
     origin: {
@@ -158,7 +157,7 @@ export const DRIVING_PRESETS: DrivingPreset[] = [
   },
   {
     id: 'sapporo-odori',
-    title: '札幌駅 → 大通公園 → すすきの',
+    title: '札幌駅 → すすきの',
     subtitle: '北海道の広幅員道路と直線交差点をドライブ',
     tag: '北海道',
     origin: {

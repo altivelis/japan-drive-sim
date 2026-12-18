@@ -25,7 +25,7 @@ export const MiniMap: React.FC = () => {
       center: [initial.lng, initial.lat],
       zoom: 15.6,
       interactive: false,
-      attributionControl: false,
+      attributionControl: { compact: true },
     });
 
     mapRef.current = map;
